@@ -4,12 +4,14 @@
 use crate::addrspace::{AddrSpace, FuncKey};
 use crate::proto::Encoder;
 use crate::stack::{Loss, Sink, Slice};
+use crate::util::FastMap;
 use crate::util::{Context, Result};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
-use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 
 const SEQ_INCREMENTAL_STATE_CLEARED: u64 = 1;
 const SEQ_NEEDS_INCREMENTAL_STATE: u64 = 2;
@@ -32,21 +34,25 @@ struct Open {
 
 struct ThreadOut {
     seq: u64,
-    uuid: u64,
-    /// Name iids already interned on this thread's sequence.
-    interned: HashSet<u64>,
+    /// Bit per name iid already interned on this thread's sequence.
+    interned: Vec<u64>,
     open: Vec<Open>,
 }
 
 pub struct TraceWriter<'a> {
     out: PathBuf,
     tmp: PathBuf,
-    w: Box<dyn Write + 'a>,
+    w: Output,
     space: &'a AddrSpace,
     min_dur: u64,
+    /// Reused packet buffer.
+    scratch: Encoder,
     /// Global name iids (the same function has the same iid on every sequence).
-    names: HashMap<FuncKey, u64>,
-    threads: HashMap<i32, ThreadOut>,
+    names: FastMap<FuncKey, u64>,
+    threads: Vec<ThreadOut>,
+    thread_index: FastMap<i32, usize>,
+    /// The last thread looked up: consecutive events are mostly one thread's.
+    last: Option<(i32, usize)>,
     /// First write error; reported by `finish`.
     error: Option<std::io::Error>,
     pub slices: u64,
@@ -56,13 +62,18 @@ pub struct TraceWriter<'a> {
 impl<'a> TraceWriter<'a> {
     /// Starts `out` (gzip if it ends in .gz) with the system trace, if any.
     /// Serialized `Trace` messages concatenate, so merging is appending.
-    pub fn create(out: &Path, system: Option<&Path>, space: &'a AddrSpace, min_dur: u64) -> Result<Self> {
+    pub fn create(
+        out: &Path,
+        system: Option<&Path>,
+        space: &'a AddrSpace,
+        min_dur: u64,
+    ) -> Result<Self> {
         let tmp = out.with_extension("tmp");
         let file = File::create(&tmp).context(|| format!("create {}", tmp.display()))?;
-        let mut w: Box<dyn Write> = if out.extension().is_some_and(|e| e == "gz") {
-            Box::new(GzEncoder::new(BufWriter::new(file), Compression::fast()))
+        let mut w = if out.extension().is_some_and(|e| e == "gz") {
+            Output::Gzip(ParallelGz::new(file))
         } else {
-            Box::new(BufWriter::new(file))
+            Output::Plain(BufWriter::new(file))
         };
         if let Some(sys) = system {
             copy_trace(sys, &mut w).context(|| format!("copy {}", sys.display()))?;
@@ -73,8 +84,11 @@ impl<'a> TraceWriter<'a> {
             w,
             space,
             min_dur,
-            names: HashMap::new(),
-            threads: HashMap::new(),
+            scratch: Encoder::new(),
+            names: FastMap::default(),
+            threads: vec![],
+            thread_index: FastMap::default(),
+            last: None,
             error: None,
             slices: 0,
             dropped_short: 0,
@@ -93,15 +107,18 @@ impl<'a> TraceWriter<'a> {
         if let Some(e) = self.error.take() {
             return Err(e).context(|| format!("write {}", self.tmp.display()));
         }
-        self.w.flush()?;
-        drop(self.w); // finishes the gzip stream
-        std::fs::rename(&self.tmp, &self.out).context(|| format!("rename to {}", self.out.display()))?;
+        self.w
+            .finish()
+            .context(|| format!("write {}", self.tmp.display()))?;
+        std::fs::rename(&self.tmp, &self.out)
+            .context(|| format!("rename to {}", self.out.display()))?;
         Ok(())
     }
 
     /// Appends one TracePacket (field 1 of `Trace`) on sequence `seq`.
     fn packet(&mut self, seq: u64, f: impl FnOnce(&mut Encoder)) {
-        let mut trace = Encoder::new();
+        let mut trace = std::mem::take(&mut self.scratch);
+        trace.buf.clear();
         trace.message(1, |p| {
             p.uint(10, seq);
             f(p);
@@ -111,14 +128,36 @@ impl<'a> TraceWriter<'a> {
                 self.error = Some(e);
             }
         }
+        self.scratch = trace;
     }
 
-    fn thread(&mut self, tid: i32) -> &mut ThreadOut {
-        if !self.threads.contains_key(&tid) {
+    /// Index of a thread's output, starting its sequence on first use: its
+    /// track (also the default track of its events) and interned category.
+    fn thread(&mut self, tid: i32) -> usize {
+        if let Some((last_tid, i)) = self.last {
+            if last_tid == tid {
+                return i;
+            }
+        }
+        let i = match self.thread_index.get(&tid) {
+            Some(&i) => i,
+            None => self.new_thread(tid),
+        };
+        self.last = Some((tid, i));
+        i
+    }
+
+    fn new_thread(&mut self, tid: i32) -> usize {
+        {
             let seq = LOSS_SEQUENCE + 1 + self.threads.len() as u64;
             let uuid = THREAD_UUID_BASE | tid as u32 as u64;
             let pid = self.space.pid_of(tid);
-            let name = self.space.thread_names.get(&tid).cloned().unwrap_or_default();
+            let name = self
+                .space
+                .thread_names
+                .get(&tid)
+                .cloned()
+                .unwrap_or_default();
             self.packet(seq, |p| {
                 p.uint(13, SEQ_INCREMENTAL_STATE_CLEARED);
                 p.message(60, |t| {
@@ -127,45 +166,60 @@ impl<'a> TraceWriter<'a> {
                         th.int(1, pid as i64).int(2, tid as i64).str(5, &name);
                     });
                 });
+                p.message(59, |defaults| {
+                    defaults.message(11, |te| {
+                        te.uint(11, uuid);
+                    });
+                });
                 p.message(12, |interned| {
                     interned.message(1, |c| {
                         c.uint(1, CATEGORY_IID).str(2, CATEGORY);
                     });
                 });
             });
-            self.threads.insert(tid, ThreadOut { seq, uuid, interned: HashSet::new(), open: vec![] });
+            self.threads.push(ThreadOut {
+                seq,
+                interned: vec![],
+                open: vec![],
+            });
         }
-        self.threads.get_mut(&tid).unwrap()
+        self.thread_index.insert(tid, self.threads.len() - 1);
+        self.threads.len() - 1
     }
 
-    fn write_begin(&mut self, tid: i32, func: FuncKey, ts: u64) {
+    fn write_begin(&mut self, ti: usize, func: FuncKey, ts: u64) {
         let next_iid = self.names.len() as u64 + 1;
         let iid = *self.names.entry(func).or_insert(next_iid);
-        let t = self.thread(tid);
-        let (seq, uuid, new_name) = (t.seq, t.uuid, t.interned.insert(iid));
+        let t = &mut self.threads[ti];
+        let (word, bit) = ((iid / 64) as usize, 1u64 << (iid % 64));
+        if t.interned.len() <= word {
+            t.interned.resize(word + 1, 0);
+        }
+        let new_name = t.interned[word] & bit == 0;
+        t.interned[word] |= bit;
+        let seq = t.seq;
+        let name = new_name.then(|| self.space.func_name(func));
         self.packet(seq, |p| {
             p.uint(8, ts).uint(13, SEQ_NEEDS_INCREMENTAL_STATE);
-            if new_name {
-                let name = self.space.func_name(func);
+            if let Some(name) = &name {
                 p.message(12, |interned| {
                     interned.message(2, |n| {
-                        n.uint(1, iid).str(2, &name);
+                        n.uint(1, iid).str(2, name);
                     });
                 });
             }
             p.message(11, |e| {
-                e.uint(9, SLICE_BEGIN).uint(11, uuid).uint(10, iid).uint(3, CATEGORY_IID);
+                e.uint(9, SLICE_BEGIN).uint(10, iid).uint(3, CATEGORY_IID);
             });
         });
     }
 
-    fn write_end(&mut self, tid: i32, ts: u64) {
-        let t = self.thread(tid);
-        let (seq, uuid) = (t.seq, t.uuid);
+    fn write_end(&mut self, ti: usize, ts: u64) {
+        let seq = self.threads[ti].seq;
         self.packet(seq, |p| {
             p.uint(8, ts).uint(13, SEQ_NEEDS_INCREMENTAL_STATE);
             p.message(11, |e| {
-                e.uint(9, SLICE_END).uint(11, uuid);
+                e.uint(9, SLICE_END);
             });
         });
     }
@@ -173,36 +227,38 @@ impl<'a> TraceWriter<'a> {
 
 impl Sink for TraceWriter<'_> {
     fn begin(&mut self, tid: i32, func: FuncKey, ts: u64) {
+        let ti = self.thread(tid);
         let written = self.min_dur == 0;
         if written {
-            self.write_begin(tid, func, ts);
+            self.write_begin(ti, func, ts);
         }
-        self.thread(tid).open.push(Open { func, ts, written });
+        self.threads[ti].open.push(Open { func, ts, written });
     }
 
     /// Short slices are dropped; a slice is written once it is known to be
     /// long enough, after any of its ancestors that were not yet written.
     fn slice(&mut self, s: &Slice) {
-        let Some(top) = self.thread(s.tid).open.pop() else { return };
+        let ti = self.thread(s.tid);
+        let Some(top) = self.threads[ti].open.pop() else {
+            return;
+        };
         if !top.written {
             if s.end - top.ts < self.min_dur {
                 self.dropped_short += 1;
                 return;
             }
-            let unwritten: Vec<(usize, FuncKey, u64)> = self.threads[&s.tid]
-                .open
-                .iter()
-                .enumerate()
-                .filter(|(_, o)| !o.written)
-                .map(|(i, o)| (i, o.func, o.ts))
-                .collect();
-            for (i, func, ts) in unwritten {
-                self.write_begin(s.tid, func, ts);
-                self.threads.get_mut(&s.tid).unwrap().open[i].written = true;
+            // Unwritten frames are always a suffix of the open stack.
+            let open = &self.threads[ti].open;
+            let first = open.iter().rposition(|o| o.written).map_or(0, |i| i + 1);
+            for i in first..open.len() {
+                let o = &mut self.threads[ti].open[i];
+                o.written = true;
+                let (func, ts) = (o.func, o.ts);
+                self.write_begin(ti, func, ts);
             }
-            self.write_begin(s.tid, top.func, top.ts);
+            self.write_begin(ti, top.func, top.ts);
         }
-        self.write_end(s.tid, s.end);
+        self.write_end(ti, s.end);
         self.slices += 1;
     }
 
@@ -210,9 +266,155 @@ impl Sink for TraceWriter<'_> {
         self.packet(LOSS_SEQUENCE, |p| {
             p.uint(8, ts);
             p.message(11, |e| {
-                e.uint(9, INSTANT).uint(11, LOSS_TRACK_UUID).str(23, &format!("{} (tid {tid})", loss_name(loss)));
+                e.uint(9, INSTANT)
+                    .uint(11, LOSS_TRACK_UUID)
+                    .str(23, &format!("{} (tid {tid})", loss_name(loss)));
             });
         });
+    }
+}
+
+/// A sink call, for running the writer on another thread.
+pub enum Event {
+    Begin(i32, FuncKey, u64),
+    Slice(Slice),
+    Loss(i32, u64, Loss),
+}
+
+impl TraceWriter<'_> {
+    pub fn apply(&mut self, e: &Event) {
+        match *e {
+            Event::Begin(tid, func, ts) => self.begin(tid, func, ts),
+            Event::Slice(ref s) => self.slice(s),
+            Event::Loss(tid, ts, loss) => self.loss(tid, ts, loss),
+        }
+    }
+}
+
+enum Output {
+    Plain(BufWriter<File>),
+    Gzip(ParallelGz),
+}
+
+impl Output {
+    fn finish(self) -> std::io::Result<()> {
+        match self {
+            Output::Plain(mut w) => w.flush(),
+            Output::Gzip(gz) => gz.finish(),
+        }
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Output::Plain(w) => w.write(buf),
+            Output::Gzip(gz) => gz.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Gzip on all cpus: the input is cut into blocks that are compressed as
+/// independent gzip members, which concatenate into one valid gzip file.
+struct ParallelGz {
+    block: Vec<u8>,
+    jobs: Option<SyncSender<GzJob>>,
+    /// Receivers of compressed blocks, in file order.
+    order: Option<SyncSender<Receiver<Vec<u8>>>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    writer: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+const GZ_BLOCK: usize = 4 << 20;
+
+/// A block to compress, and where to send the result.
+type GzJob = (Vec<u8>, SyncSender<Vec<u8>>);
+
+impl ParallelGz {
+    fn new(file: File) -> ParallelGz {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let (jobs, job_rx) = sync_channel::<GzJob>(n);
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let threads = (0..n)
+            .map(|_| {
+                let job_rx = job_rx.clone();
+                std::thread::spawn(move || loop {
+                    let job = job_rx.lock().unwrap().recv();
+                    let Ok((block, done)) = job else { return };
+                    let mut gz =
+                        GzEncoder::new(Vec::with_capacity(block.len() / 4), Compression::fast());
+                    gz.write_all(&block).expect("compressing in memory");
+                    let _ = done.send(gz.finish().expect("compressing in memory"));
+                })
+            })
+            .collect();
+        let (order, order_rx) = sync_channel::<Receiver<Vec<u8>>>(2 * n);
+        let writer = std::thread::spawn(move || {
+            let mut file = BufWriter::new(file);
+            for rx in order_rx {
+                file.write_all(
+                    &rx.recv()
+                        .map_err(|_| std::io::Error::other("compressor thread died"))?,
+                )?;
+            }
+            file.flush()
+        });
+        ParallelGz {
+            block: Vec::with_capacity(GZ_BLOCK),
+            jobs: Some(jobs),
+            order: Some(order),
+            threads,
+            writer: Some(writer),
+        }
+    }
+
+    fn send_block(&mut self) -> std::io::Result<()> {
+        let block = std::mem::replace(&mut self.block, Vec::with_capacity(GZ_BLOCK));
+        let (done, result) = sync_channel(1);
+        let died = || std::io::Error::other("gzip writer thread stopped");
+        self.order
+            .as_ref()
+            .unwrap()
+            .send(result)
+            .map_err(|_| died())?;
+        self.jobs
+            .as_ref()
+            .unwrap()
+            .send((block, done))
+            .map_err(|_| died())
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        if !self.block.is_empty() {
+            self.send_block()?;
+        }
+        drop(self.jobs.take());
+        drop(self.order.take());
+        for t in self.threads.drain(..) {
+            t.join()
+                .map_err(|_| std::io::Error::other("compressor thread panicked"))?;
+        }
+        self.writer
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| std::io::Error::other("gzip writer thread panicked"))?
+    }
+}
+
+impl Write for ParallelGz {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.block.extend_from_slice(buf);
+        if self.block.len() >= GZ_BLOCK {
+            self.send_block()?;
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

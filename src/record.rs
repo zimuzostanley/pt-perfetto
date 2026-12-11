@@ -3,6 +3,7 @@
 
 use crate::bail;
 use crate::util::{Context, Result};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -42,7 +43,9 @@ pub fn record(opts: &Options) -> Result<()> {
     let tracebox = match find_tracebox(opts.tracebox.as_deref()) {
         Some(path) => Some(start_tracebox(&path, dir)?),
         None => {
-            eprintln!("warning: tracebox not found (use --tracebox); recording without a system trace");
+            eprintln!(
+                "warning: tracebox not found (use --tracebox); recording without a system trace"
+            );
             None
         }
     };
@@ -53,12 +56,22 @@ pub fn record(opts: &Options) -> Result<()> {
     if let Some(tb) = tracebox {
         stop(tb, "tracebox");
     }
-    let clock_txt: String = clock.iter().map(|(t, n)| format!("{t} {n}\n")).collect();
+    let clock_txt = clock.iter().fold(String::new(), |mut s, (t, n)| {
+        let _ = writeln!(s, "{t} {n}");
+        s
+    });
     fs::write(dir.join("clock.txt"), clock_txt)?;
-    fs::write(dir.join("meta.txt"), format!("args: {}\n", std::env::args().collect::<Vec<_>>().join(" ")))?;
+    fs::write(
+        dir.join("meta.txt"),
+        format!("args: {}\n", std::env::args().collect::<Vec<_>>().join(" ")),
+    )?;
     give_to_invoking_user(dir);
     result?;
-    eprintln!("recorded to {}; next: pt-perfetto decode {}", dir.display(), dir.display());
+    eprintln!(
+        "recorded to {}; next: pt-perfetto decode {}",
+        dir.display(),
+        dir.display()
+    );
     Ok(())
 }
 
@@ -66,8 +79,10 @@ fn preflight() -> Result<()> {
     if !Path::new("/sys/bus/event_source/devices/intel_pt").exists() {
         bail!("this CPU or kernel has no intel_pt PMU");
     }
-    let paranoid: i32 =
-        fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(2);
+    let paranoid: i32 = fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(2);
     if unsafe { libc::geteuid() } != 0 && paranoid > 0 {
         bail!("needs root (sudo) or kernel.perf_event_paranoid <= 0 (it is {paranoid})");
     }
@@ -109,15 +124,22 @@ fn run_command(opts: &Options, mut perf: Command, cmd: &[String]) -> Result<()> 
     // spawn() returns only after exec, so the waiting happens in a helper
     // (`__run-after`) that execs the real command once released.
     let mut workload = Command::new(std::env::current_exe()?);
-    workload.arg("__run-after").arg(barrier_r.to_string()).arg("--").args(cmd);
+    workload
+        .arg("__run-after")
+        .arg(barrier_r.to_string())
+        .arg("--")
+        .args(cmd);
     unsafe {
         workload.pre_exec(move || {
             // Keep the read end across exec; the write end stays close-on-exec.
             libc::fcntl(barrier_r, libc::F_SETFD, 0);
-            if libc::getuid() == 0 && uid != 0 {
-                if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
+            if libc::getuid() == 0
+                && uid != 0
+                && (libc::setgroups(0, std::ptr::null()) != 0
+                    || libc::setgid(gid) != 0
+                    || libc::setuid(uid) != 0)
+            {
+                return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
@@ -127,35 +149,109 @@ fn run_command(opts: &Options, mut perf: Command, cmd: &[String]) -> Result<()> 
 
     let ctl = opts.out.join("ctl.fifo");
     let ack = opts.out.join("ack.fifo");
-    for f in [&ctl, &ack] {
-        let _ = fs::remove_file(f);
-        let c = std::ffi::CString::new(f.as_os_str().as_encoded_bytes()).unwrap();
-        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
-            bail!("mkfifo {}: {}", f.display(), std::io::Error::last_os_error());
+    let traced = (|| {
+        for f in [&ctl, &ack] {
+            let _ = fs::remove_file(f);
+            let c = std::ffi::CString::new(f.as_os_str().as_encoded_bytes()).unwrap();
+            if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+                bail!(
+                    "mkfifo {}: {}",
+                    f.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
         }
-    }
-    perf.args(["-D", "-1", "--control"])
-        .arg(format!("fifo:{},{}", ctl.display(), ack.display()))
-        .args(["-p", &child.id().to_string()]);
-    let perf_child = perf.spawn().context(|| "run perf".to_string())?;
-    let _guard = IgnoreSigint::new();
-
-    // Opening the fifos blocks until perf has opened its ends.
-    fs::OpenOptions::new().write(true).open(&ctl)?.write_all(b"enable\n")?;
-    let mut reply = [0u8; 4];
-    fs::File::open(&ack)?.read_exact(&mut reply)?;
+        perf.args(["-D", "-1", "--control"])
+            .arg(format!("fifo:{},{}", ctl.display(), ack.display()))
+            .args(["-p", &child.id().to_string()]);
+        let mut perf_child = perf.spawn().context(|| "run perf".to_string())?;
+        if let Err(e) = enable(&mut perf_child, &ctl, &ack) {
+            unsafe { libc::kill(perf_child.id() as i32, libc::SIGINT) };
+            let _ = perf_child.wait();
+            return Err(e);
+        }
+        Ok(perf_child)
+    })();
     let _ = fs::remove_file(&ctl);
     let _ = fs::remove_file(&ack);
+    // Release the workload only if tracing is on; closing the barrier without
+    // writing makes it exit instead of running untraced.
+    if traced.is_ok() {
+        unsafe { libc::write(barrier_w, b"g".as_ptr() as *const _, 1) };
+    }
+    unsafe { libc::close(barrier_w) };
+    let perf_child = match traced {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let _guard = IgnoreSigint::new();
 
-    unsafe {
-        libc::write(barrier_w, b"g".as_ptr() as *const _, 1);
-        libc::close(barrier_w);
+    if let Some(secs) = opts.duration {
+        let deadline = Instant::now() + Duration::from_secs_f64(secs);
+        while Instant::now() < deadline && child.try_wait()?.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if child.try_wait()?.is_none() {
+            eprintln!(
+                "stopping tracing after {secs}s; {} (pid {}) keeps running",
+                cmd[0],
+                child.id()
+            );
+            return finish_perf(perf_child, Some(0.0));
+        }
     }
     let status = child.wait()?;
     if !status.success() {
         eprintln!("warning: {} exited with {status}", cmd[0]);
     }
     finish_perf(perf_child, Some(0.0))
+}
+
+/// Sends perf "enable" over its control fifo and waits for the ack, failing
+/// (rather than blocking forever) if perf exits first.
+fn enable(perf: &mut Child, ctl: &Path, ack: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut alive = |what: &str| -> Result<()> {
+        if let Some(status) = perf.try_wait()? {
+            bail!("perf record exited ({status}) before {what}");
+        }
+        if Instant::now() > deadline {
+            bail!("perf record did not {what} within 30s");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        Ok(())
+    };
+    // Non-blocking opens: a write-open fails with ENXIO until perf opens the
+    // read end, and reads return 0 until perf writes the ack.
+    let mut ctl_w = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(ctl)
+        {
+            Ok(f) => break f,
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => alive("opening its control fifo")?,
+            Err(e) => bail!("open {}: {e}", ctl.display()),
+        }
+    };
+    let mut ack_r = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(ack)?;
+    ctl_w.write_all(b"enable\n")?;
+    let mut reply = [0u8; 4];
+    loop {
+        match ack_r.read(&mut reply) {
+            Ok(n) if n > 0 => return Ok(()),
+            Ok(_) => alive("acknowledging enable")?,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => alive("acknowledging enable")?,
+            Err(e) => bail!("read {}: {e}", ack.display()),
+        }
+    }
 }
 
 /// Waits for perf, stopping it with SIGINT after `duration` seconds if given.
@@ -200,10 +296,13 @@ fn find_tracebox(explicit: Option<&Path>) -> Option<PathBuf> {
         .into_iter()
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .map(|d| d.join("tracebox"));
-    from_path.chain(std::iter::once(PathBuf::from("/usr/local/bin/tracebox"))).find(|p| p.exists())
+    from_path
+        .chain(std::iter::once(PathBuf::from("/usr/local/bin/tracebox")))
+        .find(|p| p.exists())
 }
 
-/// Perfetto config: scheduling, wakeups, syscalls, irqs, cpu frequency/idle,
+/// Perfetto config, streamed to disk every second so long recordings keep
+/// their scheduling data: scheduling, wakeups, syscalls, irqs, cpu frequency/idle,
 /// memory counters (rss_stat, per-process and system memory, PSI, thermal).
 fn perfetto_config() -> String {
     let events = [
@@ -226,10 +325,15 @@ fn perfetto_config() -> String {
         "power/suspend_resume",
         "kmem/rss_stat",
     ];
-    let events: String = events.iter().map(|e| format!("      ftrace_events: \"{e}\"\n")).collect();
+    let events = events.iter().fold(String::new(), |mut s, e| {
+        let _ = writeln!(s, "      ftrace_events: \"{e}\"");
+        s
+    });
     format!(
-        r#"buffers {{ size_kb: 262144 fill_policy: DISCARD }}
-buffers {{ size_kb: 32768 fill_policy: DISCARD }}
+        r#"write_into_file: true
+file_write_period_ms: 1000
+buffers {{ size_kb: 131072 fill_policy: DISCARD }}
+buffers {{ size_kb: 16384 fill_policy: DISCARD }}
 data_sources {{
   config {{
     name: "linux.ftrace"
@@ -291,13 +395,20 @@ fn start_tracebox(tracebox: &Path, dir: &Path) -> Result<Child> {
         .map(|p| p.join("events/sched/sched_switch/enable"));
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if tracefs.as_ref().and_then(|p| fs::read_to_string(p).ok()).is_some_and(|s| s.trim() == "1") {
+        if tracefs
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .is_some_and(|s| s.trim() == "1")
+        {
             return Ok(child);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     stop(child, "tracebox");
-    bail!("tracebox did not start ftrace within 10s; see {}", dir.join("tracebox.log").display());
+    bail!(
+        "tracebox did not start ftrace within 10s; see {}",
+        dir.join("tracebox.log").display()
+    );
 }
 
 fn stop(mut child: Child, what: &str) {
@@ -312,7 +423,10 @@ pub fn sample_clock() -> Vec<(u64, u64)> {
     let mut samples: Vec<(u64, u64, u64)> = (0..200)
         .map(|_| {
             let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
             let t1 = unsafe { core::arch::x86_64::_rdtsc() };
             let ns = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
@@ -320,34 +434,48 @@ pub fn sample_clock() -> Vec<(u64, u64)> {
         })
         .collect();
     samples.sort_unstable();
-    samples.iter().take(10).map(|&(_, tsc, ns)| (tsc, ns)).collect()
+    samples
+        .iter()
+        .take(10)
+        .map(|&(_, tsc, ns)| (tsc, ns))
+        .collect()
 }
 
 /// Copies this process's vdso image; it is the same for every process.
 fn dump_vdso(out: &Path) -> Result<()> {
     let maps = fs::read_to_string("/proc/self/maps")?;
-    let Some(line) = maps.lines().find(|l| l.ends_with("[vdso]")) else { return Ok(()) };
+    let Some(line) = maps.lines().find(|l| l.ends_with("[vdso]")) else {
+        return Ok(());
+    };
     let range = line.split_whitespace().next().unwrap_or("");
     let (lo, hi) = range.split_once('-').unwrap_or(("0", "0"));
-    let (lo, hi) = (u64::from_str_radix(lo, 16).unwrap_or(0), u64::from_str_radix(hi, 16).unwrap_or(0));
+    let (lo, hi) = (
+        u64::from_str_radix(lo, 16).unwrap_or(0),
+        u64::from_str_radix(hi, 16).unwrap_or(0),
+    );
     let bytes = unsafe { std::slice::from_raw_parts(lo as *const u8, (hi - lo) as usize) };
     fs::write(out, bytes)?;
     Ok(())
 }
 
-/// `__run-after FD -- CMD...`: waits until FD is written (or closed), then
-/// execs CMD. Used so tracing is active before the workload starts.
+/// `__run-after FD -- CMD...`: waits for a byte on FD, then execs CMD; exits
+/// if FD closes without one. Used so tracing is active before the workload
+/// starts, and the workload never runs untraced.
 pub fn run_after(args: &[String]) -> Result<()> {
-    let (Some(fd), Some(cmd)) = (args.first().and_then(|f| f.parse::<i32>().ok()), args.get(2..)) else {
+    let (Some(fd), Some(cmd)) = (
+        args.first().and_then(|f| f.parse::<i32>().ok()),
+        args.get(2..),
+    ) else {
         bail!("usage: __run-after FD -- COMMAND");
     };
     if cmd.is_empty() {
         bail!("usage: __run-after FD -- COMMAND");
     }
     let mut b = 0u8;
-    unsafe {
-        libc::read(fd, &mut b as *mut u8 as *mut _, 1);
-        libc::close(fd);
+    let n = unsafe { libc::read(fd, &mut b as *mut u8 as *mut _, 1) };
+    unsafe { libc::close(fd) };
+    if n != 1 {
+        bail!("not starting {}: recording failed to start", cmd[0]);
     }
     let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
     bail!("exec {}: {err}", cmd[0]);

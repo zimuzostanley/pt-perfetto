@@ -1,70 +1,22 @@
-//! Intel PT -> per-thread runs of elements, one cpu stream at a time.
+//! Intel PT -> per-thread runs of timed elements, one unit at a time.
 //!
-//! perf writes one AUX stream per cpu. Tracing for a task stops when it is
-//! scheduled out and restarts (TIP.PGE) when a traced task runs again, so the
-//! stream is cut into runs at each restart; the thread of a run comes from the
-//! context-switch sideband.
+//! Tracing for a task stops when it is scheduled out (or enters the kernel,
+//! when only user space is traced) and restarts (TIP.PGE) when a traced task
+//! runs again, so a unit's output is cut into runs at each restart. The
+//! thread of a run is the one perf's AUX records say wrote those bytes.
 
 use crate::addrspace::{AddrSpace, FuncKey};
 use crate::ipt::{self, Block, Decoder, Event, ImageCache, ImageHandle, Params};
 use crate::perf::{self, PerfData, TimeConv};
 use crate::stack::{Code, Element, End, Item, Loss};
 use crate::timing::{self, Clock, Timer};
-use crate::util::{Context as _, Mmap, Result};
-use std::io::Write;
-use std::path::PathBuf;
-use std::sync::mpsc::SyncSender;
+use crate::units::{self, Owners, Unit};
 use crate::x86::{self, Branch};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-/// One cpu's AUX stream, as contiguous segments (a gap between segments is
-/// data perf lost).
-#[derive(Debug, Clone)]
-pub struct Stream {
-    pub cpu: i32,
-    /// Set when perf used per-thread buffers: the whole stream is this thread.
-    pub tid: Option<i32>,
-    /// File ranges of each contiguous segment.
-    segments: Vec<Vec<Range<usize>>>,
-    pub truncated: u64,
-}
-
-pub fn streams(perf: &PerfData) -> Vec<Stream> {
-    let per_cpu = perf.pt.map_or(true, |p| p.per_cpu_mmaps);
-    let mut by_key: BTreeMap<(i32, i32), Vec<&perf::AuxChunk>> = BTreeMap::new();
-    for c in &perf.chunks {
-        let key = if per_cpu { (c.cpu, -1) } else { (-1, c.tid) };
-        by_key.entry(key).or_default().push(c);
-    }
-    let truncated: HashMap<i32, u64> = perf.records.iter().fold(HashMap::new(), |mut m, r| {
-        if let perf::Event::Aux { flags, .. } = r.event {
-            if flags & perf::AUX_FLAG_TRUNCATED != 0 {
-                *m.entry(if per_cpu { r.id.cpu as i32 } else { r.id.tid }).or_default() += 1;
-            }
-        }
-        m
-    });
-    by_key
-        .into_iter()
-        .map(|((cpu, tid), mut chunks)| {
-            chunks.sort_by_key(|c| c.offset);
-            let mut segments: Vec<Vec<Range<usize>>> = vec![];
-            let mut next_offset = None;
-            for c in chunks {
-                if next_offset != Some(c.offset) {
-                    segments.push(vec![]);
-                }
-                segments.last_mut().unwrap().push(c.data.clone());
-                next_offset = Some(c.offset + c.data.len() as u64);
-            }
-            let key = if per_cpu { cpu } else { tid };
-            Stream { cpu, tid: (!per_cpu).then_some(tid), segments, truncated: truncated.get(&key).copied().unwrap_or(0) }
-        })
-        .collect()
-}
-
 /// Which thread runs on each cpu over time (perf clock), from switch records.
+/// Used only where AUX records do not say who wrote the data.
 #[derive(Default)]
 pub struct Switches {
     by_cpu: HashMap<i32, Vec<(u64, i32)>>,
@@ -75,11 +27,20 @@ impl Switches {
         let mut by_cpu: HashMap<i32, Vec<(u64, i32)>> = HashMap::new();
         for r in &perf.records {
             let tid = match r.event {
-                perf::Event::Switch { out: false, .. } | perf::Event::ItraceStart { .. } => r.id.tid,
-                perf::Event::Switch { out: true, other_tid, .. } if other_tid >= 0 => other_tid,
+                perf::Event::Switch { out: false, .. } | perf::Event::ItraceStart { .. } => {
+                    r.id.tid
+                }
+                perf::Event::Switch {
+                    out: true,
+                    other_tid,
+                    ..
+                } if other_tid >= 0 => other_tid,
                 _ => continue,
             };
-            by_cpu.entry(r.id.cpu as i32).or_default().push((r.id.time, tid));
+            by_cpu
+                .entry(r.id.cpu as i32)
+                .or_default()
+                .push((r.id.time, tid));
         }
         for v in by_cpu.values_mut() {
             v.sort_by_key(|&(t, _)| t);
@@ -103,14 +64,14 @@ pub fn params(perf: &PerfData) -> Params {
         stepping,
         tsc_ctc_ratio_n: pt.tsc_ctc_ratio_n,
         tsc_ctc_ratio_d: pt.tsc_ctc_ratio_d,
-        mtc_freq: perf.mtc_freq(),
+        mtc_freq: perf.mtc_freq().unwrap_or(0),
         nom_freq: pt.max_nonturbo_ratio,
     }
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct Stats {
-    pub streams: u64,
+    pub units: u64,
     pub bytes: u64,
     /// Gaps between AUX chunks (perf lost data).
     pub gaps: u64,
@@ -122,8 +83,12 @@ pub struct Stats {
     /// Bytes skipped to (re)synchronize at a PSB.
     pub unsynced_bytes: u64,
     pub overflows: u64,
-    /// Restarts where no traced thread was running per the sideband.
+    /// Runs attributed by the switch sideband because no AUX record covers them.
+    pub attributed_by_time: u64,
+    /// Runs no thread could be found for (dropped).
     pub unattributed_runs: u64,
+    /// Runs before their process's exec, in an image that is gone (dropped).
+    pub pre_exec_runs: u64,
     /// libipt error code -> count.
     pub errors: BTreeMap<i32, u64>,
     /// (binary, elf address, error code) -> count.
@@ -133,7 +98,7 @@ pub struct Stats {
 
 impl Stats {
     pub fn add(&mut self, o: &Stats) {
-        self.streams += o.streams;
+        self.units += o.units;
         self.bytes += o.bytes;
         self.gaps += o.gaps;
         self.truncated += o.truncated;
@@ -143,7 +108,9 @@ impl Stats {
         self.runs += o.runs;
         self.unsynced_bytes += o.unsynced_bytes;
         self.overflows += o.overflows;
+        self.attributed_by_time += o.attributed_by_time;
         self.unattributed_runs += o.unattributed_runs;
+        self.pre_exec_runs += o.pre_exec_runs;
         for (k, v) in &o.errors {
             *self.errors.entry(*k).or_default() += v;
         }
@@ -154,34 +121,35 @@ impl Stats {
     }
 }
 
-/// Timed elements of one thread from one cpu, in execution order. A thread's
-/// chunks are ordered by their first timestamp (it runs on one cpu at a time).
+/// Timed elements of one run (or the part of it in one unit), in execution
+/// order. A thread runs on one cpu at a time, so ordering its chunks by first
+/// timestamp orders its execution.
 pub struct Chunk {
     pub tid: i32,
     pub cpu: i32,
     pub elements: Vec<Element>,
 }
 
-/// Elements per chunk: bounds memory per stream.
-const CHUNK_ELEMENTS: usize = 16 * 1024;
-
-/// How long after a restart we look for the thread switch that caused it:
-/// the restart's timestamp can be stale by up to an MTC period.
-const ATTRIBUTION_SLACK_NS: u64 = 2_000;
+/// What decoding one unit produced.
+#[derive(Default)]
+pub struct Output {
+    pub chunks: Vec<Chunk>,
+    pub stats: Stats,
+    pub timing: timing::Stats,
+}
 
 pub struct Context<'a> {
     pub perf: &'a PerfData,
     pub space: &'a AddrSpace,
+    pub owners: &'a Owners,
     pub switches: &'a Switches,
     pub params: Params,
     pub time_conv: TimeConv,
     pub clock: Clock,
-    /// Where multi-piece segments are staged as files for libipt.
-    pub scratch_dir: PathBuf,
 }
 
-/// Decodes one stream. libipt's section cache (with its decoded-block cache)
-/// and one image per process live as long as this.
+/// Decodes units. libipt's section cache (with its decoded-block cache) and
+/// one image per process live as long as this, so a thread keeps one.
 pub struct Worker<'a> {
     images: HashMap<i32, ImageHandle>,
     cache: ImageCache,
@@ -190,7 +158,11 @@ pub struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     pub fn new(cx: &'a Context<'a>) -> Self {
-        Worker { images: HashMap::new(), cache: ImageCache::new(), cx }
+        Worker {
+            images: HashMap::new(),
+            cache: ImageCache::new(),
+            cx,
+        }
     }
 
     fn image(&mut self, pid: i32) -> &mut ImageHandle {
@@ -209,88 +181,88 @@ impl<'a> Worker<'a> {
         })
     }
 
-    /// Decodes one stream, sending chunks to `tx` as they are ready.
-    pub fn decode(&mut self, stream: &Stream, tx: SyncSender<Chunk>) -> (Stats, timing::Stats) {
-        let mut out = Builder::new(self.cx.space, stream.cpu, Timer::new(self.cx.clock), tx);
-        out.fixed_tid = stream.tid;
-        let mut stats = Stats { streams: 1, truncated: stream.truncated, ..Default::default() };
-        for (i, segment) in stream.segments.iter().enumerate() {
-            if i > 0 {
-                stats.gaps += 1;
-                out.lost(out.last_tsc, Loss::Missing);
-            }
-            let staged;
-            let buf: &[u8] = if let [piece] = segment.as_slice() {
-                &self.cx.perf.map[piece.clone()]
-            } else {
-                match self.stage(stream.cpu, i, segment) {
-                    Ok(m) => {
-                        staged = m;
-                        &staged
-                    }
-                    Err(e) => {
-                        eprintln!("warning: cpu {}: {e}", stream.cpu);
-                        out.lost(out.last_tsc, Loss::Missing);
-                        continue;
-                    }
-                }
-            };
-            stats.bytes += buf.len() as u64;
-            if let Some(mut dec) = Decoder::new(buf, &self.cx.params) {
-                self.run(&mut dec, &mut out, &mut stats);
-            };
+    pub fn decode(&mut self, unit: &Unit) -> Output {
+        let data = unit.data(&self.cx.perf.map);
+        let mut out = Builder::new(self.cx.space, unit.cpu, Timer::new(self.cx.clock));
+        let mut stats = Stats {
+            units: 1,
+            bytes: data.len() as u64,
+            ..Default::default()
+        };
+        match unit.loss_before {
+            Some(Loss::Truncated) => stats.truncated += 1,
+            Some(_) => stats.gaps += 1,
+            None => {}
         }
-        out.start_run(None);
+        out.pending_loss = unit.loss_before;
+        if let Some(mut dec) = Decoder::new(&data, &self.cx.params) {
+            self.run(unit, &mut dec, &mut out, &mut stats);
+            if let Some(loss) = unit.loss_after {
+                out.lost(out.last_tsc, loss);
+            }
+            out.end_run(dec.time().map(|t| t.0));
+        }
         stats.elements = out.elements;
         stats.runs = out.runs;
-        (stats, out.timer.stats)
+        Output {
+            chunks: out.chunks,
+            stats,
+            timing: out.timer.stats,
+        }
     }
 
-    /// libipt needs one contiguous buffer, but a stream's chunks are spread
-    /// over perf.data. Concatenate them into a file and map it, so the data
-    /// lives in the page cache instead of process memory.
-    fn stage(&self, cpu: i32, segment: usize, pieces: &[Range<usize>]) -> Result<Mmap> {
-        let path = self.cx.scratch_dir.join(format!(".pt-stream-{}-{cpu}-{segment}", std::process::id()));
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).context(|| format!("create {}", path.display()))?);
-        for p in pieces {
-            f.write_all(&self.cx.perf.map[p.clone()])?;
+    /// The thread that wrote byte `pos` of the unit, at raw time `tsc`.
+    fn attribute(&self, unit: &Unit, pos: u64, tsc: u64, stats: &mut Stats) -> i32 {
+        if let Some(tid) = unit.fixed_tid {
+            return tid;
         }
-        drop(f);
-        let map = Mmap::open(&path);
-        let _ = std::fs::remove_file(&path); // the mapping keeps the data alive
-        map
-    }
-    /// The thread that a restart at raw time `tsc` and address `ip` belongs to.
-    fn attribute(&self, cpu: i32, tsc: u64, ip: u64) -> Option<i32> {
-        let t = self.cx.time_conv.tsc_to_ns(tsc);
-        let candidates = [t + ATTRIBUTION_SLACK_NS, t].map(|t| self.cx.switches.running(cpu, t));
-        let maps = |tid: i32| self.cx.space.resolve(self.cx.space.pid_of(tid), ip).is_some();
-        candidates.iter().flatten().copied().find(|&tid| maps(tid)).or(candidates[0])
+        if let Some((tid, _)) = self.cx.owners.get(units::key(unit), unit.aux_offset(pos)) {
+            return tid;
+        }
+        match self
+            .cx
+            .switches
+            .running(unit.cpu, self.cx.time_conv.tsc_to_ns(tsc))
+        {
+            Some(tid) => {
+                stats.attributed_by_time += 1;
+                tid
+            }
+            None => {
+                stats.unattributed_runs += 1;
+                -1
+            }
+        }
     }
 
-    /// After (re)synchronizing: who is running now, and their image.
-    fn synced(&mut self, dec: &mut Decoder, out: &mut Builder, stats: &mut Stats) {
-        let tid = match out.fixed_tid {
-            Some(tid) => Some(tid),
-            None => dec.time().and_then(|(tsc, ..)| self.cx.switches.running(out.cpu, self.cx.time_conv.tsc_to_ns(tsc))),
-        };
-        if tid.is_none() {
-            stats.unattributed_runs += 1;
+    /// Starts a run for whoever wrote the data at the decoder's position.
+    fn start_run(&mut self, unit: &Unit, dec: &mut Decoder, out: &mut Builder, stats: &mut Stats) {
+        let tsc = dec.time().map_or(out.last_tsc, |t| t.0);
+        let mut tid = self.attribute(unit, dec.offset(), tsc, stats);
+        let exec = self.cx.space.exec_time.get(&self.cx.space.pid_of(tid));
+        if tid >= 0 && exec.is_some_and(|&t| self.cx.time_conv.tsc_to_ns(tsc) < t) {
+            stats.pre_exec_runs += 1;
+            tid = -1;
         }
-        let tid = tid.unwrap_or(-1);
-        if out.tid != Some(tid) {
-            out.start_run(Some(tid));
-        }
+        out.start_run(tid);
         dec.set_image(self.image(out.pid));
     }
 
-    /// The libipt block/event loop over one contiguous buffer.
-    fn run(&mut self, dec: &mut Decoder, out: &mut Builder, stats: &mut Stats) {
+    /// The libipt block/event loop over one unit.
+    fn run(&mut self, unit: &Unit, dec: &mut Decoder, out: &mut Builder, stats: &mut Stats) {
         let mut status = dec.sync_forward();
-        stats.unsynced_bytes += dec.sync_offset();
+        stats.unsynced_bytes += if status.is_ok() {
+            dec.sync_offset()
+        } else {
+            unit.len() as u64
+        };
         if status.is_ok() {
-            self.synced(dec, out, stats);
+            self.start_run(unit, dec, out, stats);
         }
+        // Past its last packet (pts_eos) the decoder goes on through code that
+        // needs no packets. The next unit decodes that code from its PSB's
+        // ip, so this unit stops there.
+        let mut tail = false;
         let mut block = Block::zeroed();
         let mut event = Event::zeroed();
         loop {
@@ -298,15 +270,27 @@ impl<'a> Worker<'a> {
                 Ok(flags) if flags & ipt::PTS_EVENT_PENDING != 0 => {
                     status = dec.event(&mut event);
                     if status.is_ok() {
-                        if let Some(pid) = self.event(&event, out, stats) {
-                            dec.set_image(self.image(pid));
-                        }
+                        self.event(unit, dec, &event, out, stats);
                     }
                 }
-                Ok(flags) if flags & ipt::PTS_EOS != 0 => break,
+                Ok(flags) if flags & ipt::PTS_EOS != 0 && !tail => {
+                    tail = true;
+                    status = Ok(flags & !ipt::PTS_EOS);
+                }
                 Ok(_) => {
                     block.ninsn = 0;
                     status = dec.next_block(&mut block);
+                    if let Some(stop) = unit.stop_ip.filter(|_| tail && block.ninsn > 0) {
+                        if block.ip == stop {
+                            break;
+                        }
+                        if (block.ip..=block.end_ip).contains(&stop) {
+                            // Straight-line code up to the stop; its final branch is the next unit's.
+                            block.iclass = ipt::iclass::OTHER;
+                            out.block(&block, dec.time().map_or(0, |t| t.0), stats);
+                            break;
+                        }
+                    }
                     // A block can carry valid instructions even when an error follows.
                     if block.ninsn > 0 {
                         let tsc = dec.time().map_or(0, |t| t.0);
@@ -315,25 +299,42 @@ impl<'a> Worker<'a> {
                 }
                 Err(e) if -e == ipt::err::EOS => break,
                 Err(e) => {
-                    *stats.errors.entry(-e).or_default() += 1;
-                    let ip = if block.ninsn > 0 { block.end_ip } else { block.ip };
-                    if let Some(hit) = out.space.resolve(out.pid, ip) {
-                        *stats.error_sites.entry((hit.map.bin, hit.elf_addr, -e)).or_default() += 1;
+                    // Errors in runs that are dropped anyway do not matter.
+                    if out.tid >= 0 {
+                        *stats.errors.entry(-e).or_default() += 1;
+                        let ip = if block.ninsn > 0 {
+                            block.end_ip
+                        } else {
+                            block.ip
+                        };
+                        if let Some(hit) = out.space.resolve(out.pid, ip) {
+                            *stats
+                                .error_sites
+                                .entry((hit.map.bin, hit.elf_addr, -e))
+                                .or_default() += 1;
+                        }
+                        out.lost(out.last_tsc, Loss::Decode(-e));
+                        out.pending_loss = Some(Loss::Decode(-e));
                     }
-                    out.lost(out.last_tsc, Loss::Decode(-e));
                     let before = dec.offset();
                     status = dec.sync_forward();
                     stats.unsynced_bytes += dec.sync_offset().saturating_sub(before);
                     if status.is_ok() {
-                        self.synced(dec, out, stats);
+                        self.start_run(unit, dec, out, stats);
                     }
                 }
             }
         }
     }
 
-    /// Handles a decoder event; returns a pid whose image must be loaded.
-    fn event(&mut self, ev: &Event, out: &mut Builder, stats: &mut Stats) -> Option<i32> {
+    fn event(
+        &mut self,
+        unit: &Unit,
+        dec: &mut Decoder,
+        ev: &Event,
+        out: &mut Builder,
+        stats: &mut Stats,
+    ) {
         let ts = if ev.has_tsc() { ev.tsc } else { 0 };
         if ts != 0 {
             out.last_tsc = ts;
@@ -343,24 +344,28 @@ impl<'a> Worker<'a> {
                 // Every restart starts a new run, even for the same thread: it
                 // may have run on another cpu meanwhile, and runs are what get
                 // ordered across cpus.
-                let (ip, _) = ev.enabled();
-                let tid = out.fixed_tid.or_else(|| self.attribute(out.cpu, out.last_tsc, ip)).unwrap_or_else(|| {
-                    stats.unattributed_runs += 1;
-                    -1
+                self.start_run(unit, dec, out, stats);
+                out.push(Element {
+                    ts,
+                    item: Item::Resume,
                 });
-                out.start_run(Some(tid));
-                out.push(Element { ts, item: Item::Resume });
-                return Some(out.pid);
             }
             ipt::ev::DISABLED | ipt::ev::ASYNC_DISABLED | ipt::ev::STOP => {
                 out.flush();
-                out.push(Element { ts, item: Item::Pause });
+                out.push(Element {
+                    ts,
+                    item: Item::Pause,
+                });
             }
             ipt::ev::ASYNC_BRANCH => {
                 // The interrupted element ends here, whether or not it was flushed.
                 let (from, _to) = ev.async_branch();
                 out.flush();
-                if let Some(Element { item: Item::Code(c), .. }) = out.pending.last_mut() {
+                if let Some(Element {
+                    item: Item::Code(c),
+                    ..
+                }) = out.run.last_mut()
+                {
                     c.end = End::Interrupt { ret: from };
                 }
             }
@@ -370,81 +375,93 @@ impl<'a> Worker<'a> {
             }
             _ => {}
         }
-        None
     }
 }
 
-/// Accumulates blocks into elements, times them, and sends them in chunks.
+/// A function (or, without symbols, a mapping) at its runtime address range.
+struct Resolved {
+    pid: i32,
+    range: Range<u64>,
+    func: Option<FuncKey>,
+    /// Key of `range.start`.
+    base: FuncKey,
+}
+
+/// Accumulates blocks into elements and runs into timed chunks.
 struct Builder<'a> {
     space: &'a AddrSpace,
     cpu: i32,
-    fixed_tid: Option<i32>,
-    tid: Option<i32>,
+    tid: i32,
     pid: i32,
     /// Observed, not yet timed elements of the current run.
-    pending: Vec<Element>,
+    run: Vec<Element>,
+    /// Data was lost before the next run starts; tell that run's thread.
+    pending_loss: Option<Loss>,
     timer: Timer,
-    tx: SyncSender<Chunk>,
+    chunks: Vec<Chunk>,
     /// The element being extended, and the runtime range of its function.
     cur: Option<(Element, Range<u64>)>,
+    last_func: Option<Resolved>,
     last_tsc: u64,
     elements: u64,
     runs: u64,
 }
 
 impl<'a> Builder<'a> {
-    fn new(space: &'a AddrSpace, cpu: i32, timer: Timer, tx: SyncSender<Chunk>) -> Self {
+    fn new(space: &'a AddrSpace, cpu: i32, timer: Timer) -> Self {
         Builder {
             space,
             cpu,
-            fixed_tid: None,
-            tid: None,
+            tid: -1,
             pid: -1,
-            pending: Vec::with_capacity(CHUNK_ELEMENTS),
+            run: vec![],
+            pending_loss: None,
             timer,
-            tx,
+            chunks: vec![],
             cur: None,
+            last_func: None,
             last_tsc: 0,
             elements: 0,
             runs: 0,
         }
     }
 
-    /// Ends the current run (sending everything) and starts one for `tid`.
-    fn start_run(&mut self, tid: Option<i32>) {
-        self.flush();
-        self.send(true);
+    /// Ends the current run and starts one for `tid` (-1: unknown, dropped).
+    fn start_run(&mut self, tid: i32) {
+        self.end_run(None);
         self.tid = tid;
-        self.pid = tid.map_or(-1, |t| self.space.pid_of(t));
-        self.runs += tid.is_some() as u64;
+        self.pid = if tid >= 0 { self.space.pid_of(tid) } else { -1 };
+        self.runs += (tid >= 0) as u64;
+        if let Some(loss) = self.pending_loss.take() {
+            self.push(Element {
+                ts: self.last_tsc,
+                item: Item::Lost(loss),
+            });
+        }
+    }
+
+    /// Times the current run and hands it out. `next_raw` is the raw time
+    /// where it ends, if known.
+    fn end_run(&mut self, next_raw: Option<u64>) {
+        self.flush();
+        if self.run.is_empty() {
+            return;
+        }
+        let mut elements = std::mem::take(&mut self.run);
+        self.timer.finish(&mut elements, next_raw);
+        if self.tid >= 0 {
+            self.chunks.push(Chunk {
+                tid: self.tid,
+                cpu: self.cpu,
+                elements,
+            });
+        }
     }
 
     fn push(&mut self, mut e: Element) {
-        if self.pending.len() >= CHUNK_ELEMENTS {
-            self.send(false);
-        }
         self.timer.observe(&mut e);
-        self.pending.push(e);
+        self.run.push(e);
         self.elements += 1;
-    }
-
-    /// Times and sends pending elements: all of them at the end of a run,
-    /// otherwise up to the last point where the timing anchor is known.
-    fn send(&mut self, end_of_run: bool) {
-        let mut cut = if end_of_run { self.pending.len() } else { timing::cut_point(&self.pending) };
-        if cut == 0 {
-            if self.pending.len() < 4 * CHUNK_ELEMENTS {
-                return;
-            }
-            cut = self.pending.len(); // one huge timestamp group: give up the anchor
-        }
-        let mut head: Vec<Element> = self.pending.drain(..cut).collect();
-        let next_raw = self.pending.first().map(|e| e.ts);
-        self.timer.finish(&mut head, next_raw);
-        if let Some(tid) = self.tid.filter(|&t| t >= 0) {
-            // The receiver only goes away on a fatal error elsewhere.
-            let _ = self.tx.send(Chunk { tid, cpu: self.cpu, elements: head });
-        }
     }
 
     fn flush(&mut self) {
@@ -455,14 +472,24 @@ impl<'a> Builder<'a> {
 
     fn lost(&mut self, ts: u64, loss: Loss) {
         self.flush();
-        self.push(Element { ts, item: Item::Lost(loss) });
+        self.push(Element {
+            ts,
+            item: Item::Lost(loss),
+        });
     }
 
     fn block(&mut self, b: &Block, tsc: u64, stats: &mut Stats) {
         stats.blocks += 1;
         stats.insns += b.ninsn as u64;
         let end = self.block_end(b);
-        if let Some((Element { item: Item::Code(c), .. }, range)) = &mut self.cur {
+        if let Some((
+            Element {
+                item: Item::Code(c),
+                ..
+            },
+            range,
+        )) = &mut self.cur
+        {
             if c.end == End::Next && range.contains(&b.ip) {
                 c.ninsn += b.ninsn as u32;
                 c.end = end;
@@ -471,27 +498,86 @@ impl<'a> Builder<'a> {
             }
         }
         self.flush();
-        let (func, entry, range) = match self.space.resolve(self.pid, b.ip) {
-            Some(hit) => {
-                let entry = FuncKey { bin: hit.map.bin, addr: hit.elf_addr };
-                match hit.bin.symbols.lookup(hit.elf_addr) {
-                    Some(f) => {
-                        let lo = b.ip - (hit.elf_addr - f.start);
-                        (Some(FuncKey { bin: hit.map.bin, addr: f.owner }), entry, lo..lo + (f.end - f.start))
-                    }
-                    None => (None, entry, hit.map.start..hit.map.end),
+        let (func, entry, range) = self.resolve(b.ip, stats);
+        let code = Code {
+            func,
+            entry,
+            ip: b.ip,
+            ninsn: b.ninsn as u32,
+            end,
+            kernel: false,
+        };
+        // The block started executing around the previous reading.
+        let ts = if self.last_tsc != 0 {
+            self.last_tsc
+        } else {
+            tsc
+        };
+        self.cur = Some((
+            Element {
+                ts,
+                item: Item::Code(code),
+            },
+            range,
+        ));
+        self.last_tsc = tsc;
+    }
+
+    /// (function, entry key, runtime range of the function) for `ip`. Blocks
+    /// mostly stay in one function, so the last answer is reused.
+    fn resolve(&mut self, ip: u64, stats: &mut Stats) -> (Option<FuncKey>, FuncKey, Range<u64>) {
+        let at = |f: &Resolved| {
+            (
+                f.func,
+                FuncKey {
+                    bin: f.base.bin,
+                    addr: f.base.addr + (ip - f.range.start),
+                },
+                f.range.clone(),
+            )
+        };
+        if let Some(f) = self
+            .last_func
+            .as_ref()
+            .filter(|f| f.pid == self.pid && f.range.contains(&ip))
+        {
+            return at(f);
+        }
+        let Some(hit) = self.space.resolve(self.pid, ip) else {
+            stats.unresolved_ips += 1;
+            return (
+                None,
+                FuncKey {
+                    bin: u32::MAX,
+                    addr: ip,
+                },
+                ip..ip + 1,
+            );
+        };
+        let bin = hit.map.bin;
+        let f = match hit.bin.symbols.lookup(hit.elf_addr) {
+            Some(s) => {
+                let lo = ip - (hit.elf_addr - s.start);
+                Resolved {
+                    pid: self.pid,
+                    range: lo..lo + (s.end - s.start),
+                    func: Some(FuncKey { bin, addr: s.owner }),
+                    base: FuncKey { bin, addr: s.start },
                 }
             }
-            None => {
-                stats.unresolved_ips += 1;
-                (None, FuncKey { bin: u32::MAX, addr: b.ip }, b.ip..b.ip + 1)
-            }
+            None => Resolved {
+                pid: self.pid,
+                range: hit.map.start..hit.map.end,
+                func: None,
+                base: FuncKey {
+                    bin,
+                    addr: hit.elf_addr - (ip - hit.map.start),
+                },
+            },
         };
-        let code = Code { func, entry, ip: b.ip, ninsn: b.ninsn as u32, end, kernel: false };
-        // The block started executing around the previous reading.
-        let ts = if self.last_tsc != 0 { self.last_tsc } else { tsc };
-        self.cur = Some((Element { ts, item: Item::Code(code) }, range));
-        self.last_tsc = tsc;
+        let r = at(&f);
+        self.last_func = Some(f);
+        r
     }
 
     /// How the last instruction of a block transfers control.
@@ -505,14 +591,20 @@ impl<'a> Builder<'a> {
         };
         match b.iclass {
             ipt::iclass::CALL => match decoded() {
-                Some((Branch::Call, len)) => End::Call { ret: b.end_ip + len as u64 },
+                Some((Branch::Call, len)) => End::Call {
+                    ret: b.end_ip + len as u64,
+                },
                 _ => End::Call { ret: 0 },
             },
             ipt::iclass::RETURN => End::Ret,
-            ipt::iclass::FAR_CALL => End::Syscall { ret: decoded().map_or(0, |(_, len)| b.end_ip + len as u64) },
+            ipt::iclass::FAR_CALL => End::Syscall {
+                ret: decoded().map_or(0, |(_, len)| b.end_ip + len as u64),
+            },
             ipt::iclass::FAR_RETURN => End::Iret,
             ipt::iclass::ERROR => match decoded() {
-                Some((Branch::Call, len)) => End::Call { ret: b.end_ip + len as u64 },
+                Some((Branch::Call, len)) => End::Call {
+                    ret: b.end_ip + len as u64,
+                },
                 Some((Branch::Ret, _)) => End::Ret,
                 _ => End::Next,
             },

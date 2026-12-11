@@ -5,8 +5,7 @@
 
 use crate::perf::{Event, PerfData};
 use crate::symbols::{self, SymbolTable};
-use crate::util::Mmap;
-use rayon::prelude::*;
+use crate::util::{self, Mmap};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +30,8 @@ pub struct Binary {
     segments: Vec<(u64, u64, u64)>,
     /// Why this binary's code is unavailable, if it is.
     problem: Option<String>,
+    /// The file on disk is not the one that was recorded.
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,9 @@ pub struct AddrSpace {
     procs: HashMap<i32, Vec<Mapping>>,
     pub tid_pid: HashMap<i32, i32>,
     pub thread_names: HashMap<i32, String>,
+    /// pid -> perf time of its last exec. Earlier code ran in an image whose
+    /// mappings are gone, so it is not decoded.
+    pub exec_time: HashMap<i32, u64>,
     /// Problems that make decoding untrustworthy (missing files, build-id
     /// mismatches, conflicting mappings).
     pub problems: Vec<String>,
@@ -66,22 +70,52 @@ impl AddrSpace {
         let mut space = AddrSpace::default();
         let mut bin_ids: HashMap<String, u32> = HashMap::new();
         let mut paths = vec![];
+        // Build-ids from MMAP2 records; the header's build-id table is the fallback.
+        let mut build_ids: HashMap<&str, &[u8]> = perf
+            .build_ids
+            .iter()
+            .map(|(p, id)| (p.as_str(), id.as_slice()))
+            .collect();
 
         let mut records: Vec<_> = perf.records.iter().collect();
         records.sort_by_key(|r| r.id.time);
         for r in records {
             match &r.event {
-                Event::Mmap { pid, start, len, pgoff, path, exec: true, kernel: false, .. } => {
+                // The legacy vsyscall page is never executed by modern libcs.
+                Event::Mmap {
+                    pid,
+                    start,
+                    len,
+                    pgoff,
+                    path,
+                    exec: true,
+                    kernel: false,
+                    build_id,
+                } if path != "[vsyscall]" => {
+                    if !build_id.is_empty() {
+                        build_ids.insert(path, build_id);
+                    }
                     let bin = *bin_ids.entry(path.clone()).or_insert_with(|| {
                         paths.push(path.clone());
                         paths.len() as u32 - 1
                     });
-                    let map = Mapping { start: *start, end: start + len, pgoff: *pgoff, bin };
+                    let map = Mapping {
+                        start: *start,
+                        end: start + len,
+                        pgoff: *pgoff,
+                        bin,
+                    };
                     space.add_mapping(*pid, map, &paths);
                 }
-                Event::Comm { pid, tid, name, exec } => {
+                Event::Comm {
+                    pid,
+                    tid,
+                    name,
+                    exec,
+                } => {
                     if *exec {
                         space.procs.remove(pid);
+                        space.exec_time.insert(*pid, r.id.time);
                     }
                     space.tid_pid.insert(*tid, *pid);
                     space.thread_names.insert(*tid, name.clone());
@@ -103,16 +137,34 @@ impl AddrSpace {
             }
         }
 
-        space.binaries = paths.par_iter().map(|p| load_binary(p, record_dir, perf)).collect();
-        let problems: Vec<String> = space.binaries.iter().filter_map(|b| b.problem.clone()).collect();
+        // Only binaries still mapped matter: the rest was replaced by an exec.
+        let mut mapped = vec![false; paths.len()];
+        space
+            .procs
+            .values()
+            .flatten()
+            .for_each(|m| mapped[m.bin as usize] = true);
+        space.binaries = util::par_map(&paths, |i, p| {
+            if mapped[i] {
+                load_binary(p, record_dir, build_ids.get(p.as_str()).copied())
+            } else {
+                Binary::unused(p)
+            }
+        });
+        let problems: Vec<String> = space
+            .binaries
+            .iter()
+            .filter_map(|b| b.problem.clone())
+            .collect();
         space.problems.extend(problems);
         space
     }
 
     fn add_mapping(&mut self, pid: i32, map: Mapping, paths: &[String]) {
         let maps = self.procs.entry(pid).or_default();
-        let overlapping: Vec<usize> =
-            (0..maps.len()).filter(|&i| maps[i].start < map.end && map.start < maps[i].end).collect();
+        let overlapping: Vec<usize> = (0..maps.len())
+            .filter(|&i| maps[i].start < map.end && map.start < maps[i].end)
+            .collect();
         for &i in overlapping.iter().rev() {
             let old = maps.remove(i);
             if old.bin != map.bin || old.pgoff != map.pgoff || old.start != map.start {
@@ -156,13 +208,17 @@ impl AddrSpace {
         let hit = self.resolve(pid, ip)?;
         let data = hit.bin.data.as_deref()?;
         let off = (ip - hit.map.start + hit.map.pgoff) as usize;
-        let end = (off + len).min(data.len()).min((hit.map.end - hit.map.start + hit.map.pgoff) as usize);
+        let end = (off + len)
+            .min(data.len())
+            .min((hit.map.end - hit.map.start + hit.map.pgoff) as usize);
         data.get(off..end)
     }
 
     /// Human-readable name of a function key.
     pub fn func_name(&self, key: FuncKey) -> String {
-        let bin = &self.binaries[key.bin as usize];
+        let Some(bin) = self.binaries.get(key.bin as usize) else {
+            return format!("{:#x}", key.addr);
+        };
         match bin.symbols.name_at(key.addr) {
             Some(name) => symbols::display_name(name),
             None => format!("{}+{:#x}", short_path(&bin.path), key.addr),
@@ -173,14 +229,26 @@ impl AddrSpace {
 /// Loads a mapped binary. A file that is missing or changed since recording
 /// is left without code (`data: None`): decoding it with the wrong bytes would
 /// produce wrong call stacks, while missing code shows up as decode errors.
-fn load_binary(path: &str, record_dir: &Path, perf: &PerfData) -> Binary {
-    let file = if path == "[vdso]" { record_dir.join("vdso.so") } else { PathBuf::from(path) };
+fn load_binary(path: &str, record_dir: &Path, build_id: Option<&[u8]>) -> Binary {
+    let file = if path == "[vdso]" {
+        record_dir.join("vdso.so")
+    } else {
+        PathBuf::from(path)
+    };
     let mut data = Mmap::open(&file).ok().filter(|d| !d.is_empty());
-    let mut problem = None;
-    match (&data, perf.build_ids.get(path)) {
-        (None, _) => problem = Some(format!("{path}: cannot read {}; its code is not decoded", file.display())),
-        (Some(d), Some(expected)) if symbols::build_id(d).as_deref() != Some(expected.as_slice()) => {
-            problem = Some(format!("{path}: changed since recording (build-id differs); its code is not decoded"));
+    let (mut problem, mut changed) = (None, false);
+    match (&data, build_id) {
+        (None, _) => {
+            problem = Some(format!(
+                "{path}: cannot read {}; its code is not decoded",
+                file.display()
+            ))
+        }
+        (Some(d), Some(expected)) if symbols::build_id(d).as_deref() != Some(expected) => {
+            problem = Some(format!(
+                "{path}: changed since recording (build-id differs)"
+            ));
+            changed = true;
             data = None;
         }
         _ => {}
@@ -189,7 +257,30 @@ fn load_binary(path: &str, record_dir: &Path, perf: &PerfData) -> Binary {
         Some(d) => (SymbolTable::from_elf(d), symbols::load_segments(d)),
         None => (SymbolTable::default(), vec![]),
     };
-    Binary { path: path.to_string(), file, data, symbols, segments, problem }
+    Binary {
+        path: path.to_string(),
+        file,
+        data,
+        symbols,
+        segments,
+        problem,
+        changed,
+    }
+}
+
+impl Binary {
+    /// A binary no live mapping refers to: named, never read.
+    fn unused(path: &str) -> Binary {
+        Binary {
+            path: path.to_string(),
+            file: PathBuf::from(path),
+            data: None,
+            symbols: SymbolTable::default(),
+            segments: vec![],
+            problem: None,
+            changed: false,
+        }
+    }
 }
 
 pub fn short_path(path: &str) -> &str {

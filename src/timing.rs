@@ -26,27 +26,46 @@ impl Clock {
             .collect();
         match Clock::fit(&pairs) {
             Some(c) => Ok(c),
-            None => bail!("{}: need clock samples from before and after recording", path.display()),
+            None => bail!(
+                "{}: need clock samples from before and after recording",
+                path.display()
+            ),
         }
     }
 
     /// Least-squares fit of ns against tsc.
     pub fn fit(pairs: &[(u64, u64)]) -> Option<Clock> {
         let &(tsc0, ns0) = pairs.first()?;
-        let pts: Vec<(f64, f64)> =
-            pairs.iter().map(|&(t, n)| (t.wrapping_sub(tsc0) as i64 as f64, n.wrapping_sub(ns0) as i64 as f64)).collect();
+        let pts: Vec<(f64, f64)> = pairs
+            .iter()
+            .map(|&(t, n)| {
+                (
+                    t.wrapping_sub(tsc0) as i64 as f64,
+                    n.wrapping_sub(ns0) as i64 as f64,
+                )
+            })
+            .collect();
         let n = pts.len() as f64;
-        let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+        let (mx, my) = (
+            pts.iter().map(|p| p.0).sum::<f64>() / n,
+            pts.iter().map(|p| p.1).sum::<f64>() / n,
+        );
         let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+        // Samples spread by less than ~1000 TSC ticks (they are taken before
+        // and after recording, seconds apart) give no usable slope.
         if sxx < 1e6 {
-            return None; // samples too close together to fit a slope
+            return None;
         }
         let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
         let slope = sxy / sxx;
         // Re-anchor at the mean so the intercept is exact.
         let tsc_mean = tsc0.wrapping_add(mx.round() as u64);
         let ns_mean = ns0.wrapping_add(my.round() as u64);
-        Some(Clock { tsc0: tsc_mean, ns0: ns_mean, ns_per_tick: slope })
+        Some(Clock {
+            tsc0: tsc_mean,
+            ns0: ns_mean,
+            ns_per_tick: slope,
+        })
     }
 
     pub fn ns(&self, tsc: u64) -> u64 {
@@ -94,7 +113,14 @@ pub struct Timer {
 
 impl Timer {
     pub fn new(clock: Clock) -> Timer {
-        Timer { clock, last_raw: 0, stale_value: None, finished_raw: 0, prev_ns: 0, stats: Stats::default() }
+        Timer {
+            clock,
+            last_raw: 0,
+            stale_value: None,
+            finished_raw: 0,
+            prev_ns: 0,
+            stats: Stats::default(),
+        }
     }
 
     /// After a restart the decoder still reports the time from before the gap
@@ -136,16 +162,6 @@ impl Timer {
     }
 }
 
-/// Where a buffer of observed elements can be split so that the prefix can be
-/// finished now: at the start of the last group of equal raw times, so that
-/// group's anchor stays with it. Returns 0 if there is no such point.
-pub fn cut_point(elems: &[Element]) -> usize {
-    (1..elems.len())
-        .rev()
-        .find(|&i| matches!(elems[i].item, Item::Code(_)) && elems[i].ts != 0 && elems[i].ts != elems[i - 1].ts)
-        .unwrap_or(0)
-}
-
 /// Unknown (0) times take the next known time, else the previous one.
 /// Returns false if nothing is known.
 fn fill_unknown(elems: &mut [Element], next: u64, prev: u64) -> bool {
@@ -184,7 +200,9 @@ fn interpolate(elems: &mut [Element], next_raw: Option<u64>, stats: &mut Stats) 
             continue;
         }
         let anchor = match elems.get(j) {
-            Some(e) => (matches!(e.item, Item::Code(_) | Item::Pause) && e.ts > raw).then_some(e.ts),
+            Some(e) => {
+                (matches!(e.item, Item::Code(_) | Item::Pause) && e.ts > raw).then_some(e.ts)
+            }
             None => next_raw.filter(|&t| t > raw),
         };
         match anchor {
@@ -215,13 +233,27 @@ mod tests {
 
     fn code(ts: u64, ninsn: u32) -> Element {
         let key = FuncKey { bin: 0, addr: 0 };
-        Element { ts, item: Item::Code(Code { func: None, entry: key, ip: 0, ninsn, end: End::Next, kernel: false }) }
+        Element {
+            ts,
+            item: Item::Code(Code {
+                func: None,
+                entry: key,
+                ip: 0,
+                ninsn,
+                end: End::Next,
+                kernel: false,
+            }),
+        }
     }
     fn at(ts: u64, item: Item) -> Element {
         Element { ts, item }
     }
     fn identity() -> Clock {
-        Clock { tsc0: 0, ns0: 0, ns_per_tick: 1.0 }
+        Clock {
+            tsc0: 0,
+            ns0: 0,
+            ns_per_tick: 1.0,
+        }
     }
     /// Times a whole buffer in one go.
     fn assign(elems: &mut [Element], clock: &Clock, stats: &mut Stats) {
@@ -248,7 +280,14 @@ mod tests {
 
     #[test]
     fn stale_time_after_restart_takes_first_fresh_time() {
-        let mut e = vec![code(100, 1), at(0, Item::Pause), at(0, Item::Resume), code(100, 1), code(100, 1), code(500, 1)];
+        let mut e = vec![
+            code(100, 1),
+            at(0, Item::Pause),
+            at(0, Item::Resume),
+            code(100, 1),
+            code(100, 1),
+            code(500, 1),
+        ];
         let mut s = Stats::default();
         assign(&mut e, &identity(), &mut s);
         assert_eq!(s.stale, 2);
@@ -257,7 +296,12 @@ mod tests {
 
     #[test]
     fn does_not_interpolate_across_a_restart() {
-        let mut e = vec![code(100, 1), code(100, 1), at(150, Item::Resume), code(300, 1)];
+        let mut e = vec![
+            code(100, 1),
+            code(100, 1),
+            at(150, Item::Resume),
+            code(300, 1),
+        ];
         let mut s = Stats::default();
         assign(&mut e, &identity(), &mut s);
         assert_eq!(times(&e), vec![100, 100, 150, 300]);
@@ -281,28 +325,11 @@ mod tests {
     }
 
     #[test]
-    fn chunked_timing_matches_whole_buffer() {
-        let make = || vec![code(100, 1), code(100, 3), code(100, 4), code(200, 1), code(200, 1), code(300, 2), code(400, 1)];
-        let mut whole = make();
-        assign(&mut whole, &identity(), &mut Stats::default());
-
-        let mut t = Timer::new(identity());
-        let mut pending = make();
-        pending.iter_mut().for_each(|e| t.observe(e));
-        let cut = cut_point(&pending[..5]);
-        assert_eq!(cut, 3, "cut at the start of the 200 group");
-        let mut head: Vec<Element> = pending.drain(..cut).collect();
-        t.finish(&mut head, Some(pending[0].ts));
-        let next = None;
-        t.finish(&mut pending, next);
-        head.extend(pending);
-        assert_eq!(times(&head), times(&whole));
-    }
-
-    #[test]
     fn clock_fit() {
         // 2.5 ticks per ns, offset 1000 ns.
-        let pairs: Vec<(u64, u64)> = (0..10).map(|i| (5_000_000_000 + i * 250_000_000, 1000 + i * 100_000_000)).collect();
+        let pairs: Vec<(u64, u64)> = (0..10)
+            .map(|i| (5_000_000_000 + i * 250_000_000, 1000 + i * 100_000_000))
+            .collect();
         let c = Clock::fit(&pairs).unwrap();
         assert_eq!(c.ns(5_000_000_000), 1000);
         assert_eq!(c.ns(5_000_000_000 + 2_500_000_000), 1_000_001_000);

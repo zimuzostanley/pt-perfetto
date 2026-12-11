@@ -1,6 +1,7 @@
 //! Function symbol tables from ELF files, and name demangling.
 
 use object::{Object, ObjectSegment, ObjectSymbol, SymbolKind};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// A function's address range, in the ELF's own virtual address space.
@@ -25,7 +26,9 @@ impl SymbolTable {
     /// the image has no `.symtab`, a separate debug file found by build-id is
     /// used instead.
     pub fn from_elf(data: &[u8]) -> SymbolTable {
-        let Ok(file) = object::File::parse(data) else { return SymbolTable::default() };
+        let Ok(file) = object::File::parse(data) else {
+            return SymbolTable::default();
+        };
         let symtab = functions(file.symbols());
         if !symtab.is_empty() {
             return Self::build(symtab);
@@ -50,15 +53,30 @@ impl SymbolTable {
         let mut funcs: Vec<Func> = Vec::with_capacity(raw.len());
         for (i, &(start, size, name, _)) in raw.iter().enumerate() {
             let next = raw.get(i + 1).map_or(u64::MAX, |s| s.0);
-            let end = if size == 0 { next } else { (start + size).min(next) };
-            funcs.push(Func { start, end, owner: start, name: name.to_string() });
+            let end = if size == 0 {
+                next
+            } else {
+                (start + size).min(next)
+            };
+            funcs.push(Func {
+                start,
+                end,
+                owner: start,
+                name: name.to_string(),
+            });
         }
 
         // Point split-off parts at their parent function.
         let by_name: std::collections::HashMap<&str, u64> =
             funcs.iter().map(|f| (f.name.as_str(), f.start)).collect();
-        let owners: Vec<u64> =
-            funcs.iter().map(|f| split_parent(&f.name).and_then(|p| by_name.get(p).copied()).unwrap_or(f.start)).collect();
+        let owners: Vec<u64> = funcs
+            .iter()
+            .map(|f| {
+                split_parent(&f.name)
+                    .and_then(|p| by_name.get(p).copied())
+                    .unwrap_or(f.start)
+            })
+            .collect();
         for (f, owner) in funcs.iter_mut().zip(owners) {
             f.owner = owner;
         }
@@ -66,14 +84,19 @@ impl SymbolTable {
     }
 
     pub fn lookup(&self, addr: u64) -> Option<&Func> {
-        let i = self.funcs.partition_point(|f| f.start <= addr).checked_sub(1)?;
+        let i = self
+            .funcs
+            .partition_point(|f| f.start <= addr)
+            .checked_sub(1)?;
         let f = &self.funcs[i];
         (addr < f.end).then_some(f)
     }
 
     /// The name of the function starting at `start` (an `owner` address).
     pub fn name_at(&self, start: u64) -> Option<&str> {
-        self.lookup(start).filter(|f| f.start == start).map(|f| f.name.as_str())
+        self.lookup(start)
+            .filter(|f| f.start == start)
+            .map(|f| f.name.as_str())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -82,7 +105,9 @@ impl SymbolTable {
 }
 
 /// Defined code symbols as (start, size, name, is_global).
-fn functions<'d, S: ObjectSymbol<'d>>(syms: impl Iterator<Item = S>) -> Vec<(u64, u64, &'d str, bool)> {
+fn functions<'d, S: ObjectSymbol<'d>>(
+    syms: impl Iterator<Item = S>,
+) -> Vec<(u64, u64, &'d str, bool)> {
     syms.filter(|s| s.kind() == SymbolKind::Text && s.is_definition() && s.address() != 0)
         .filter_map(|s| Some((s.address(), s.size(), s.name().ok()?, s.is_global())))
         .collect()
@@ -101,8 +126,13 @@ fn split_parent(name: &str) -> Option<&str> {
 /// /usr/lib/debug/.build-id/xx/yyyy.debug for the file's build-id.
 fn debug_file(file: &object::File) -> Option<PathBuf> {
     let id = file.build_id().ok()??;
-    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    let path = Path::new("/usr/lib/debug/.build-id").join(&hex[..2]).join(format!("{}.debug", &hex[2..]));
+    let hex: String = id.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    let path = Path::new("/usr/lib/debug/.build-id")
+        .join(&hex[..2])
+        .join(format!("{}.debug", &hex[2..]));
     path.exists().then_some(path)
 }
 
@@ -114,8 +144,12 @@ pub fn build_id(data: &[u8]) -> Option<Vec<u8>> {
 
 /// PT_LOAD segments: (file offset, file size, virtual address).
 pub fn load_segments(data: &[u8]) -> Vec<(u64, u64, u64)> {
-    let Ok(file) = object::File::parse(data) else { return vec![] };
-    file.segments().map(|s| (s.file_range().0, s.file_range().1, s.address())).collect()
+    let Ok(file) = object::File::parse(data) else {
+        return vec![];
+    };
+    file.segments()
+        .map(|s| (s.file_range().0, s.file_range().1, s.address()))
+        .collect()
 }
 
 /// Demangles C++ and Rust names; drops Rust hashes. Limits length so
@@ -125,8 +159,11 @@ pub fn display_name(mangled: &str) -> String {
     let name = if is_rust(mangled) {
         format!("{:#}", rustc_demangle::demangle(mangled))
     } else if let Ok(sym) = cpp_demangle::Symbol::new(mangled) {
-        let opts = cpp_demangle::DemangleOptions::new().no_params().no_return_type();
-        sym.demangle_with_options(&opts).unwrap_or_else(|_| mangled.to_string())
+        let opts = cpp_demangle::DemangleOptions::new()
+            .no_params()
+            .no_return_type();
+        sym.demangle_with_options(&opts)
+            .unwrap_or_else(|_| mangled.to_string())
     } else {
         mangled.to_string()
     };
@@ -149,7 +186,9 @@ fn is_rust(name: &str) -> bool {
     let base = name.split('.').next().unwrap_or(name);
     base.len() > 20 && {
         let tail = &base[base.len() - 20..];
-        tail.starts_with("17h") && tail.ends_with('E') && tail[3..19].bytes().all(|b| b.is_ascii_hexdigit())
+        tail.starts_with("17h")
+            && tail.ends_with('E')
+            && tail[3..19].bytes().all(|b| b.is_ascii_hexdigit())
     }
 }
 
@@ -167,7 +206,11 @@ mod tests {
         ]);
         assert_eq!(t.lookup(0x1010).unwrap().name, "foo");
         assert!(t.lookup(0x1030).is_none(), "gap after sized symbol");
-        assert_eq!(t.lookup(0x1fff).unwrap().name, "bar", "unsized runs to next symbol");
+        assert_eq!(
+            t.lookup(0x1fff).unwrap().name,
+            "bar",
+            "unsized runs to next symbol"
+        );
         let cold = t.lookup(0x2004).unwrap();
         assert_eq!((cold.name.as_str(), cold.owner), ("foo.cold", 0x1000));
         assert_eq!(t.name_at(0x1000), Some("foo"));
@@ -175,8 +218,14 @@ mod tests {
 
     #[test]
     fn demangle() {
-        assert_eq!(display_name("_ZN8perfetto15trace_processor3FooEv"), "perfetto::trace_processor::Foo");
-        assert_eq!(display_name("_ZN4core3ptr13drop_in_place17h0123456789abcdefE"), "core::ptr::drop_in_place");
+        assert_eq!(
+            display_name("_ZN8perfetto15trace_processor3FooEv"),
+            "perfetto::trace_processor::Foo"
+        );
+        assert_eq!(
+            display_name("_ZN4core3ptr13drop_in_place17h0123456789abcdefE"),
+            "core::ptr::drop_in_place"
+        );
         assert_eq!(display_name("main"), "main");
         assert!(display_name(&"x".repeat(500)).len() <= 180);
     }

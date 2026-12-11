@@ -2,12 +2,14 @@ mod addrspace;
 mod decode;
 mod ipt;
 mod perf;
+mod pipeline;
 mod pprof;
 mod proto;
 mod record;
 mod stack;
 mod symbols;
 mod timing;
+mod units;
 mod util;
 mod verify;
 mod writer;
@@ -16,10 +18,8 @@ mod x86;
 use crate::addrspace::{short_path, AddrSpace};
 use crate::stack::{Loss, Sink, Slice, StackBuilder, Trie};
 use crate::util::{human_bytes, Result};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{sync_channel, Receiver};
 use std::time::Instant;
 
 const USAGE: &str = "\
@@ -28,13 +28,14 @@ pt-perfetto: Intel PT function-call slices merged into a Perfetto trace
 usage:
   pt-perfetto record [-o DIR] [--duration SECS] [--aux SIZE] [--tracebox PATH]
                      (-p PID[,PID..] | -t TID[,TID..] | -- COMMAND [ARGS..])
-  pt-perfetto decode DIR [-o OUT.pftrace.gz] [--min-dur NS]
+  pt-perfetto decode DIR [-o OUT.pftrace[.gz]] [--min-dur DUR] [-j THREADS]
   pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 
-record   needs root. Writes DIR (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so
-decode   writes OUT (default DIR/trace.pftrace.gz) and a pprof profile next to it (.pb.gz)
-         with exact call counts and self time. --min-dur drops short slices from the
-         trace only (default 0).
+record   needs root or kernel.perf_event_paranoid <= 0. Writes DIR (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so
+decode   writes OUT (default DIR/trace.pftrace.gz; gzipped if it ends in .gz) and a
+         pprof profile OUT.pb.gz with exact call counts and self time. --min-dur
+         drops shorter slices from the trace, not the profile (default 1us; 0 keeps
+         all). -j sets decoder threads (default: all cpus).
 verify   checks PT slices against sched_switch and syscalls.
 
 exit codes: 0 ok, 1 error, 2 usage, 3 output written but suspicious (see report)";
@@ -45,7 +46,13 @@ fn main() -> ExitCode {
         Some("record") => parse_record(&args[1..]).and_then(|o| record::record(&o).map(|_| 0)),
         Some("decode") => parse_decode(&args[1..]).and_then(|o| run_decode(&o)),
         Some("__run-after") => record::run_after(&args[1..]).map(|_| 0),
-        Some("verify") => parse_verify(&args[1..]).and_then(|(t, tp)| Ok(if verify::verify(&t, tp.as_deref())? { 0 } else { 3 })),
+        Some("verify") => parse_verify(&args[1..]).and_then(|(t, tp)| {
+            Ok(if verify::verify(&t, tp.as_deref())? {
+                0
+            } else {
+                3
+            })
+        }),
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             Ok(0)
@@ -78,11 +85,13 @@ impl<'a> Args<'a> {
         self.rest.next().map(String::as_str)
     }
     fn value(&mut self, flag: &str) -> Result<&'a str> {
-        self.next().ok_or_else(|| util::Error(format!("usage: {flag} needs a value")))
+        self.next()
+            .ok_or_else(|| util::Error(format!("usage: {flag} needs a value")))
     }
     fn number<T: std::str::FromStr>(&mut self, flag: &str) -> Result<T> {
         let v = self.value(flag)?;
-        v.parse().map_err(|_| util::Error(format!("usage: {flag}: not a number: {v}")))
+        v.parse()
+            .map_err(|_| util::Error(format!("usage: {flag}: not a number: {v}")))
     }
     fn remaining(&mut self) -> Vec<String> {
         self.rest.by_ref().cloned().collect()
@@ -110,29 +119,67 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
         Some(t) => t,
         None => bail!("usage: say what to trace: -p, -t or -- COMMAND"),
     };
-    Ok(record::Options { out, target, duration, aux_size: aux, tracebox })
+    Ok(record::Options {
+        out,
+        target,
+        duration,
+        aux_size: aux,
+        tracebox,
+    })
 }
 
 struct DecodeOptions {
     dir: PathBuf,
     out: PathBuf,
     min_dur: u64,
+    threads: usize,
+}
+
+/// Units of PT data decoded independently: big enough that per-unit setup is
+/// noise, small enough that all cpus get work and buffered output stays small.
+const UNIT_BYTES: usize = 1 << 20;
+
+/// "0", "500ns", "2us", "1ms", "1s" -> nanoseconds.
+fn parse_duration(flag: &str, v: &str) -> Result<u64> {
+    let split = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+    let (num, unit) = v.split_at(split);
+    let scale = match unit {
+        "ns" => 1,
+        "us" => 1_000,
+        "ms" => 1_000_000,
+        "s" => 1_000_000_000,
+        "" if num == "0" => 0,
+        _ => bail!("usage: {flag}: want a duration like 2us, got {v}"),
+    };
+    let n: u64 = num
+        .parse()
+        .map_err(|_| util::Error(format!("usage: {flag}: want a duration like 2us, got {v}")))?;
+    Ok(n * scale)
 }
 
 fn parse_decode(args: &[String]) -> Result<DecodeOptions> {
     let mut a = Args::new(args);
-    let (mut dir, mut out, mut min_dur) = (None, None, 0);
+    let (mut dir, mut out, mut min_dur) = (None, None, 1_000);
+    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     while let Some(arg) = a.next() {
         match arg {
             "-o" => out = Some(PathBuf::from(a.value(arg)?)),
-            "--min-dur" => min_dur = a.number(arg)?,
+            "--min-dur" => min_dur = parse_duration(arg, a.value(arg)?)?,
+            "-j" => threads = a.number::<usize>(arg)?.max(1),
             _ if !arg.starts_with('-') && dir.is_none() => dir = Some(PathBuf::from(arg)),
             _ => bail!("usage: unknown argument {arg}"),
         }
     }
-    let Some(dir) = dir else { bail!("usage: decode needs the record directory") };
+    let Some(dir) = dir else {
+        bail!("usage: decode needs the record directory")
+    };
     let out = out.unwrap_or_else(|| dir.join("trace.pftrace.gz"));
-    Ok(DecodeOptions { dir, out, min_dur })
+    Ok(DecodeOptions {
+        dir,
+        out,
+        min_dur,
+        threads,
+    })
 }
 
 fn parse_verify(args: &[String]) -> Result<(PathBuf, Option<PathBuf>)> {
@@ -151,22 +198,40 @@ fn parse_verify(args: &[String]) -> Result<(PathBuf, Option<PathBuf>)> {
     }
 }
 
-/// Sends every slice to the trace (filtered) and the profile (unfiltered).
-struct Sinks<'a> {
-    trace: writer::TraceWriter<'a>,
+/// Sends every slice to the profile (unfiltered) and, in batches, to the
+/// trace writer's thread.
+struct Sinks {
+    batch: Vec<writer::Event>,
+    trace: std::sync::mpsc::SyncSender<Vec<writer::Event>>,
     profile: pprof::ProfileSink,
 }
 
-impl Sink for Sinks<'_> {
+const EVENT_BATCH: usize = 64 * 1024;
+
+impl Sinks {
+    fn send(&mut self, e: writer::Event) {
+        self.batch.push(e);
+        if self.batch.len() == EVENT_BATCH {
+            self.flush();
+        }
+    }
+    fn flush(&mut self) {
+        let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(EVENT_BATCH));
+        // The writer only stops early on a panic, which is reported at join.
+        let _ = self.trace.send(batch);
+    }
+}
+
+impl Sink for Sinks {
     fn begin(&mut self, tid: i32, func: addrspace::FuncKey, ts: u64) {
-        self.trace.begin(tid, func, ts);
+        self.send(writer::Event::Begin(tid, func, ts));
     }
     fn slice(&mut self, s: &Slice) {
-        self.trace.slice(s);
+        self.send(writer::Event::Slice(*s));
         self.profile.slice(s);
     }
     fn loss(&mut self, tid: i32, ts: u64, loss: Loss) {
-        self.trace.loss(tid, ts, loss);
+        self.send(writer::Event::Loss(tid, ts, loss));
     }
 }
 
@@ -175,91 +240,116 @@ fn run_decode(o: &DecodeOptions) -> Result<u8> {
     let perf = perf::PerfData::open(&o.dir.join("pt.data"))?;
     let clock = timing::Clock::load(&o.dir.join("clock.txt"))?;
     let space = AddrSpace::build(&perf, &o.dir);
-    // A rebuilt workload cannot be decoded. Our own launcher only runs until
-    // it execs the workload, so a rebuilt pt-perfetto does not matter.
-    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).map(|p| p.display().to_string());
-    let changed: Vec<&String> = space
-        .problems
+    // Decoding a rebuilt binary would follow the wrong code.
+    let changed: Vec<&str> = space
+        .binaries
         .iter()
-        .filter(|p| p.contains("changed since recording") && !me.as_ref().is_some_and(|me| p.starts_with(me.as_str())))
+        .filter(|b| b.changed)
+        .map(|b| b.path.as_str())
         .collect();
     if !changed.is_empty() {
-        bail!("cannot decode: {}", changed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "));
+        bail!(
+            "cannot decode: changed since recording (build-id differs): {}",
+            changed.join(", ")
+        );
     }
-    let Some(time_conv) = perf.time_conv else { bail!("pt.data has no TIME_CONV record (perf too old?)") };
+    let Some(time_conv) = perf.time_conv else {
+        bail!("pt.data has no TIME_CONV record (perf too old?)")
+    };
+    if perf.mtc_freq().is_none() {
+        bail!("pt.data has no intel_pt event (AUXTRACE_INFO and attrs do not match)");
+    }
+    let owners = units::Owners::new(&perf);
     let switches = decode::Switches::new(&perf);
     let cx = decode::Context {
         perf: &perf,
         space: &space,
+        owners: &owners,
         switches: &switches,
         params: decode::params(&perf),
         time_conv,
         clock,
-        scratch_dir: o.dir.clone(),
     };
-    let streams = decode::streams(&perf);
+    // Tests shrink units to put many boundaries in a small trace.
+    let unit_bytes = std::env::var("PT_PERFETTO_UNIT_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(UNIT_BYTES);
+    let streams = units::units(&perf, &owners, unit_bytes);
     if streams.is_empty() {
         bail!("no Intel PT data in {}", o.dir.display());
     }
     let system = o.dir.join("system.pftrace");
     let system = system.exists().then_some(system.as_path());
-    let mut sinks = Sinks { trace: writer::TraceWriter::create(&o.out, system, &space, o.min_dur)?, profile: pprof::ProfileSink::default() };
+    let mut trace = writer::TraceWriter::create(&o.out, system, &space, o.min_dur)?;
     let t_read = t0.elapsed();
 
-    // One decoder thread per cpu stream sends timed chunks through a small
-    // bounded channel; this thread merges them by time (a thread runs on one
-    // cpu at a time, so its chunks come out in execution order) and builds
-    // call stacks. Memory stays bounded however long the trace is.
+    // Units decode in parallel; their chunks arrive here merged by time and
+    // call stacks are built per thread. The trace is encoded on its own thread.
     let mut trie = Trie::new();
-    let mut builders: HashMap<i32, StackBuilder> = HashMap::new();
-    let (mut dstats, mut tstats) = (decode::Stats::default(), timing::Stats::default());
-    std::thread::scope(|scope| {
-        let mut workers = vec![];
-        let mut heads: Vec<(Receiver<decode::Chunk>, Option<decode::Chunk>)> = vec![];
-        for stream in &streams {
-            let (tx, rx) = sync_channel(4);
-            let cx = &cx;
-            workers.push(scope.spawn(move || decode::Worker::new(cx).decode(stream, tx)));
-            heads.push((rx, None));
-        }
-        loop {
-            for (rx, head) in heads.iter_mut() {
-                if head.is_none() {
-                    *head = rx.recv().ok(); // None once the stream is done
-                }
-            }
-            let next = heads
-                .iter_mut()
-                .filter_map(|(_, h)| h.as_ref().map(|c| (c.elements.first().map_or(0, |e| e.ts), c.cpu)).zip(Some(h)))
-                .min_by_key(|(key, _)| *key)
-                .and_then(|(_, h)| h.take());
-            let Some(chunk) = next else { break };
-            let b = builders.entry(chunk.tid).or_insert_with(|| StackBuilder::new(chunk.tid));
+    let mut builders: util::FastMap<i32, StackBuilder> = Default::default();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<writer::Event>>(4);
+    let mut sinks = Sinks {
+        batch: Vec::with_capacity(EVENT_BATCH),
+        trace: tx,
+        profile: pprof::ProfileSink::default(),
+    };
+    let (dstats, tstats, sstats, profile) = std::thread::scope(|scope| {
+        let trace = &mut trace;
+        let writer = scope.spawn(move || rx.iter().flatten().for_each(|e| trace.apply(&e)));
+        let (dstats, tstats) = pipeline::decode(&cx, streams, o.threads, |chunk| {
+            let b = builders
+                .entry(chunk.tid)
+                .or_insert_with(|| StackBuilder::new(chunk.tid));
             for e in &chunk.elements {
                 b.push(e, &mut trie, &mut sinks);
             }
+        });
+        let mut sstats = stack::Stats::default();
+        let mut tids: Vec<_> = builders.keys().copied().collect();
+        tids.sort_unstable();
+        for tid in tids {
+            let b = builders.get_mut(&tid).unwrap();
+            b.finish(&mut sinks);
+            sstats.add(&b.stats);
         }
-        for w in workers {
-            let (d, t) = w.join().expect("decoder thread panicked");
-            dstats.add(&d);
-            tstats.add(&t);
-        }
+        sinks.flush();
+        let Sinks {
+            trace: sender,
+            profile,
+            ..
+        } = sinks;
+        drop(sender); // ends the writer's input
+        writer.join().expect("trace writer panicked");
+        (dstats, tstats, sstats, profile)
     });
-    let mut sstats = stack::Stats::default();
-    let mut tids: Vec<_> = builders.keys().copied().collect();
-    tids.sort_unstable();
-    for tid in tids {
-        let b = builders.get_mut(&tid).unwrap();
-        b.finish(&mut sinks);
-        sstats.add(&b.stats);
-    }
-    let (slices, dropped_short) = (sinks.trace.slices, sinks.trace.dropped_short);
-    sinks.trace.finish()?;
+    let (slices, dropped_short) = (trace.slices, trace.dropped_short);
+    trace.finish()?;
     let profile_path = profile_path(&o.out);
-    sinks.profile.write(&profile_path, &trie, &space)?;
+    profile.write(&profile_path, &trie, &space)?;
     let t_total = t0.elapsed();
 
-    let report = Report { space: &space, d: &dstats, t: &tstats, s: &sstats, slices, dropped_short, system: system.is_some() };
+    let lost_records = perf
+        .records
+        .iter()
+        .map(|r| {
+            if let perf::Event::Lost { count } = r.event {
+                count
+            } else {
+                0
+            }
+        })
+        .sum();
+    let report = Report {
+        space: &space,
+        d: &dstats,
+        t: &tstats,
+        s: &sstats,
+        slices,
+        dropped_short,
+        lost_records,
+        system: system.is_some(),
+    };
     report.print();
     eprintln!(
         "time: setup {:.2}s, decode+write {:.2}s; peak RSS {}",
@@ -275,9 +365,15 @@ fn run_decode(o: &DecodeOptions) -> Result<u8> {
     Ok(if problems.is_empty() { 0 } else { 3 })
 }
 
+/// x.pftrace.gz -> x.pb.gz (only the trace extension is replaced, so
+/// a.1.pftrace and a.2.pftrace get different profiles).
 fn profile_path(trace: &Path) -> PathBuf {
-    let name = trace.file_name().and_then(|n| n.to_str()).unwrap_or("trace");
-    let stem = name.split('.').next().unwrap_or(name);
+    let name = trace
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("trace");
+    let name = name.strip_suffix(".gz").unwrap_or(name);
+    let stem = name.strip_suffix(".pftrace").unwrap_or(name);
     trace.with_file_name(format!("{stem}.pb.gz"))
 }
 
@@ -294,35 +390,59 @@ struct Report<'a> {
     s: &'a stack::Stats,
     slices: u64,
     dropped_short: u64,
+    /// Sideband records (mmaps, switches) perf lost.
+    lost_records: u64,
     system: bool,
 }
 
 impl Report<'_> {
     fn print(&self) {
         let (d, t, s) = (self.d, self.t, self.s);
-        eprintln!("PT data: {} in {} cpu streams; {} gaps, {} truncated AUX records, {} skipped to sync",
-            human_bytes(d.bytes), d.streams, d.gaps, d.truncated, human_bytes(d.unsynced_bytes));
-        eprintln!("decoded: {} instructions, {} blocks, {} elements, {} runs ({} unattributed); {} overflows",
-            d.insns, d.blocks, d.elements, d.runs, d.unattributed_runs, d.overflows);
+        eprintln!(
+            "PT data: {} in {} units; {} gaps, {} truncated AUX records, {} skipped to sync",
+            human_bytes(d.bytes),
+            d.units,
+            d.gaps,
+            d.truncated,
+            human_bytes(d.unsynced_bytes)
+        );
+        eprintln!("decoded: {} instructions, {} blocks, {} elements, {} runs ({} attributed by switch time, {} unattributed, {} before exec dropped); {} overflows",
+            d.insns, d.blocks, d.elements, d.runs, d.attributed_by_time, d.unattributed_runs, d.pre_exec_runs, d.overflows);
         if !d.errors.is_empty() {
-            let errs: Vec<String> = d.errors.iter().map(|(c, n)| format!("{} x{n}", ipt::errstr(*c))).collect();
+            let errs: Vec<String> = d
+                .errors
+                .iter()
+                .map(|(c, n)| format!("{} x{n}", ipt::errstr(*c)))
+                .collect();
             eprintln!("decode errors: {}", errs.join(", "));
             let mut sites: Vec<_> = d.error_sites.iter().collect();
             sites.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
             for ((bin, addr, code), n) in sites.into_iter().take(20) {
-                let path = self.space.binaries.get(*bin as usize).map_or("?", |b| short_path(&b.path));
+                let path = self
+                    .space
+                    .binaries
+                    .get(*bin as usize)
+                    .map_or("?", |b| short_path(&b.path));
                 eprintln!("  {path}+{addr:#x}: {} x{n}", ipt::errstr(*code));
             }
         }
         eprintln!("timing: {} stale after restart, {} unanchored groups, {} untimed streams, {} clamped (max {} ns)",
             t.stale, t.unanchored, t.untimed, t.clamped, t.max_clamp_ns);
-        eprintln!("stacks: returns by address {} / by function {} / as jump {}; callers adopted {}; tail calls {}",
-            s.ret_by_addr, s.ret_by_func, s.ret_as_jump, s.callers_adopted, s.tail_calls);
+        eprintln!("stacks: returns by address {} / by function {} / as jump {} / from signal handlers {}; callers adopted {}; tail calls {}; out-of-order times {}",
+            s.ret_by_addr, s.ret_by_func, s.ret_as_jump, s.async_returns, s.callers_adopted, s.tail_calls, s.backward_ts);
         eprintln!("restarts: resumed in place {}, deeper {}, elsewhere {}; out-of-view traps {}; losses {} (returns into lost callers {})",
             s.resumed_in_place, s.resumed_deeper, s.resumed_elsewhere, s.out_of_view_traps, s.losses, s.ret_into_lost);
-        eprintln!("slices: {} written, {} shorter than --min-dur dropped", self.slices, self.dropped_short);
-        let unsymbolized: Vec<&str> =
-            self.space.binaries.iter().filter(|b| b.data.is_some() && b.symbols.is_empty()).map(|b| short_path(&b.path)).collect();
+        eprintln!(
+            "slices: {} written, {} shorter than --min-dur dropped",
+            self.slices, self.dropped_short
+        );
+        let unsymbolized: Vec<&str> = self
+            .space
+            .binaries
+            .iter()
+            .filter(|b| b.data.is_some() && b.symbols.is_empty())
+            .map(|b| short_path(&b.path))
+            .collect();
         if !unsymbolized.is_empty() {
             eprintln!("no symbols: {}", unsymbolized.join(", "));
         }
@@ -346,10 +466,22 @@ impl Report<'_> {
             p.push(format!("{errors} decode errors"));
         }
         if d.overflows > 0 || d.truncated > 0 || d.gaps > 0 {
-            p.push(format!("trace data lost: {} overflows, {} truncated AUX records, {} gaps", d.overflows, d.truncated, d.gaps));
+            p.push(format!(
+                "trace data lost: {} overflows, {} truncated AUX records, {} gaps",
+                d.overflows, d.truncated, d.gaps
+            ));
+        }
+        if self.lost_records > 0 {
+            p.push(format!(
+                "perf lost {} sideband records (mmaps, switches, AUX ranges)",
+                self.lost_records
+            ));
         }
         if d.unattributed_runs > 0 {
-            p.push(format!("{} runs could not be attributed to a thread", d.unattributed_runs));
+            p.push(format!(
+                "{} runs could not be attributed to a thread",
+                d.unattributed_runs
+            ));
         }
         if t.untimed > 0 {
             p.push(format!("{} streams without timing", t.untimed));

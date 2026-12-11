@@ -15,7 +15,10 @@ pub enum Branch {
 /// too short to tell. The length is exact for branches only.
 pub fn classify(code: &[u8]) -> Option<(Branch, usize)> {
     let mut i = 0;
-    while matches!(code.get(i)?, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3) {
+    while matches!(
+        code.get(i)?,
+        0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+    ) {
         i += 1;
     }
     if (0x40..=0x4f).contains(code.get(i)?) {
@@ -43,7 +46,7 @@ pub fn classify(code: &[u8]) -> Option<(Branch, usize)> {
             let modrm = *code.get(i)?;
             let kind = match (modrm >> 3) & 7 {
                 2 => Branch::Call,
-                3 | 4 | 5 => Branch::Jump,
+                3..=5 => Branch::Jump,
                 _ => Branch::Other,
             };
             (kind, modrm_len(&code[i..])?)
@@ -89,7 +92,10 @@ mod tests {
         // call *0x10(%rax)
         assert_eq!(classify(&[0xff, 0x50, 0x10]), Some((Branch::Call, 3)));
         // call *0x12345678(%rip)
-        assert_eq!(classify(&[0xff, 0x15, 0x78, 0x56, 0x34, 0x12]), Some((Branch::Call, 6)));
+        assert_eq!(
+            classify(&[0xff, 0x15, 0x78, 0x56, 0x34, 0x12]),
+            Some((Branch::Call, 6))
+        );
         // call *(%rax,%rbx,8)
         assert_eq!(classify(&[0xff, 0x14, 0xd8]), Some((Branch::Call, 3)));
         // call *0x8(%rsp)  (SIB, disp8)
@@ -99,7 +105,10 @@ mod tests {
         // notrack call *%rax
         assert_eq!(classify(&[0x3e, 0xff, 0xd0]), Some((Branch::Call, 3)));
         // call *0x0(,%rax,8) -> SIB with no base, disp32
-        assert_eq!(classify(&[0xff, 0x14, 0xc5, 0, 0, 0, 0]), Some((Branch::Call, 7)));
+        assert_eq!(
+            classify(&[0xff, 0x14, 0xc5, 0, 0, 0, 0]),
+            Some((Branch::Call, 7))
+        );
     }
 
     #[test]

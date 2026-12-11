@@ -24,7 +24,6 @@ const MISC_COMM_EXEC: u16 = 1 << 13;
 const MISC_MMAP_BUILD_ID: u16 = 1 << 14;
 
 pub const AUX_FLAG_TRUNCATED: u64 = 0x01;
-pub const AUX_FLAG_COLLISION: u64 = 0x08;
 
 const FEAT_BUILD_ID: usize = 2;
 const FEAT_CPUID: usize = 9;
@@ -34,8 +33,6 @@ pub struct Attr {
     pub kind: u32,
     pub config: u64,
     pub sample_type: u64,
-    /// The flags bitfield word of perf_event_attr (bit 18 = sample_id_all).
-    pub flags: u64,
     pub ids: Vec<u64>,
 }
 
@@ -50,18 +47,45 @@ pub struct SampleId {
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    Mmap { pid: i32, start: u64, len: u64, pgoff: u64, path: String, exec: bool, kernel: bool, build_id: Vec<u8> },
-    Comm { pid: i32, tid: i32, name: String, exec: bool },
-    Fork { pid: i32, ppid: i32, tid: i32 },
-    Exit { pid: i32, tid: i32 },
+    Mmap {
+        pid: i32,
+        start: u64,
+        len: u64,
+        pgoff: u64,
+        path: String,
+        exec: bool,
+        kernel: bool,
+        build_id: Vec<u8>,
+    },
+    Comm {
+        pid: i32,
+        tid: i32,
+        name: String,
+        exec: bool,
+    },
+    Fork {
+        pid: i32,
+        ppid: i32,
+        tid: i32,
+    },
     /// Context switch. `out` = the sample tid is leaving the cpu.
     /// `other_tid` is the next/previous task for cpu-wide records, else -1.
-    Switch { out: bool, other_pid: i32, other_tid: i32 },
-    ItraceStart { pid: i32, tid: i32 },
-    TextPoke { addr: u64, old: Vec<u8>, new: Vec<u8> },
-    Ksymbol { addr: u64, len: u32, name: String, unregister: bool },
-    Aux { offset: u64, size: u64, flags: u64 },
-    Lost { count: u64 },
+    Switch {
+        out: bool,
+        other_tid: i32,
+    },
+    ItraceStart {
+        pid: i32,
+        tid: i32,
+    },
+    Aux {
+        offset: u64,
+        size: u64,
+        flags: u64,
+    },
+    Lost {
+        count: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -73,8 +97,6 @@ pub struct Record {
 /// One PERF_RECORD_AUXTRACE payload.
 #[derive(Debug, Clone)]
 pub struct AuxChunk {
-    /// mmap index: one AUX buffer per cpu (or per thread with --per-thread).
-    pub idx: u32,
     pub cpu: i32,
     pub tid: i32,
     /// Position of this chunk in the AUX buffer's byte stream.
@@ -99,18 +121,15 @@ impl TimeConv {
             .wrapping_add(quot.wrapping_mul(self.mult))
             .wrapping_add(((rem as u128 * self.mult as u128) >> self.shift) as u64)
     }
-
-    pub fn ns_to_tsc(&self, ns: u64) -> u64 {
-        let t = ns.wrapping_sub(self.zero) as u128;
-        let quot = t / self.mult as u128;
-        let rem = t % self.mult as u128;
-        ((quot << self.shift) + (rem << self.shift) / self.mult as u128) as u64
-    }
 }
 
 /// Values from the intel_pt AUXTRACE_INFO private area that libipt needs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PtInfo {
+    /// perf_event_attr.type of the intel_pt PMU on the recording machine.
+    pub pmu_type: u32,
+    /// Bit mask of `mtc_period` in the intel_pt attr.config.
+    pub mtc_freq_mask: u64,
     pub tsc_ctc_ratio_n: u32,
     pub tsc_ctc_ratio_d: u32,
     pub max_nonturbo_ratio: u8,
@@ -134,7 +153,11 @@ pub struct PerfData {
 impl PerfData {
     /// Opens a perf.data file, or the `data` file inside a perf output directory.
     pub fn open(path: &Path) -> Result<PerfData> {
-        let path = if path.is_dir() { path.join("data") } else { path.to_path_buf() };
+        let path = if path.is_dir() {
+            path.join("data")
+        } else {
+            path.to_path_buf()
+        };
         let map = Arc::new(Mmap::open(&path)?);
         let mut pd = PerfData {
             path,
@@ -147,7 +170,8 @@ impl PerfData {
             cpu: None,
             build_ids: HashMap::new(),
         };
-        pd.parse().context(|| format!("parse {}", pd.path.display()))?;
+        pd.parse()
+            .context(|| format!("parse {}", pd.path.display()))?;
         Ok(pd)
     }
 
@@ -186,15 +210,24 @@ impl PerfData {
                     // AUXTRACE: payload follows the record and is not counted in `size`.
                     let mut c = Cursor::new(body);
                     let (len, offset, _reference) = (c.u64() as usize, c.u64(), c.u64());
-                    let (idx, tid, cpu) = (c.u32(), c.u32() as i32, c.u32() as i32);
+                    let (_idx, tid, cpu) = (c.u32(), c.u32() as i32, c.u32() as i32);
                     let data = next..(next + len).min(end);
                     next += len;
-                    self.chunks.push(AuxChunk { idx, cpu, tid, offset, data });
+                    self.chunks.push(AuxChunk {
+                        cpu,
+                        tid,
+                        offset,
+                        data,
+                    });
                 }
                 70 => self.pt = Some(parse_pt_info(body)),
                 79 => {
                     let mut c = Cursor::new(body);
-                    self.time_conv = Some(TimeConv { shift: c.u64(), mult: c.u64(), zero: c.u64() });
+                    self.time_conv = Some(TimeConv {
+                        shift: c.u64(),
+                        mult: c.u64(),
+                        zero: c.u64(),
+                    });
                 }
                 _ => {
                     if let Some(event) = parse_event(kind, misc, body) {
@@ -215,17 +248,15 @@ impl PerfData {
                 continue;
             }
             let (off, size) = (table.u64() as usize, table.u64() as usize);
-            let Some(sec) = data.get(off..off + size) else { continue };
+            let Some(sec) = data.get(off..off + size) else {
+                continue;
+            };
             match bit {
                 FEAT_BUILD_ID => self.build_ids = parse_build_ids(sec),
                 FEAT_CPUID => self.cpu = parse_cpuid(sec),
                 _ => {}
             }
         }
-    }
-
-    pub fn chunk_data(&self, c: &AuxChunk) -> &[u8] {
-        &self.map[c.data.clone()]
     }
 }
 
@@ -243,7 +274,7 @@ fn parse_attrs(data: &[u8], sec: (usize, usize), attr_size: usize) -> Result<Vec
         let _period = c.u64();
         let sample_type = c.u64();
         let _read_format = c.u64();
-        let flags = c.u64();
+        let _flags = c.u64();
         let mut ids_sec = Cursor::new(&entry[attr_size - 16..]);
         let (off, size) = (ids_sec.u64() as usize, ids_sec.u64() as usize);
         let ids = data
@@ -252,7 +283,12 @@ fn parse_attrs(data: &[u8], sec: (usize, usize), attr_size: usize) -> Result<Vec
             .chunks_exact(8)
             .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
             .collect();
-        attrs.push(Attr { kind, config, sample_type, flags, ids });
+        attrs.push(Attr {
+            kind,
+            config,
+            sample_type,
+            ids,
+        });
     }
     Ok(attrs)
 }
@@ -268,9 +304,16 @@ struct IdLayout {
 impl IdLayout {
     fn new(attrs: &[Attr]) -> Self {
         let default_type = attrs.first().map_or(0, |a| a.sample_type);
-        let by_id = attrs.iter().flat_map(|a| a.ids.iter().map(move |&id| (id, a.sample_type))).collect();
+        let by_id = attrs
+            .iter()
+            .flat_map(|a| a.ids.iter().map(move |&id| (id, a.sample_type)))
+            .collect();
         let use_identifier = attrs.iter().all(|a| a.sample_type & SAMPLE_IDENTIFIER != 0);
-        IdLayout { default_type, by_id, use_identifier }
+        IdLayout {
+            default_type,
+            by_id,
+            use_identifier,
+        }
     }
 
     /// Parses the trailer from the end of `body` (fields are in a fixed order).
@@ -288,7 +331,11 @@ impl IdLayout {
             end = end.saturating_sub(n);
             &body[end..end + n.min(body.len() - end)]
         };
-        let mut id = SampleId { pid: -1, tid: -1, ..Default::default() };
+        let mut id = SampleId {
+            pid: -1,
+            tid: -1,
+            ..Default::default()
+        };
         if st & SAMPLE_IDENTIFIER != 0 {
             take(8);
         }
@@ -320,7 +367,16 @@ fn parse_event(kind: u32, misc: u16, body: &[u8]) -> Option<Event> {
         1 => {
             let (pid, _tid) = (c.u32() as i32, c.u32());
             let (start, len, pgoff) = (c.u64(), c.u64(), c.u64());
-            Event::Mmap { pid, start, len, pgoff, path: c.cstr(), exec: true, kernel, build_id: vec![] }
+            Event::Mmap {
+                pid,
+                start,
+                len,
+                pgoff,
+                path: c.cstr(),
+                exec: true,
+                kernel,
+                build_id: vec![],
+            }
         }
         10 => {
             let (pid, _tid) = (c.u32() as i32, c.u32());
@@ -336,40 +392,53 @@ fn parse_event(kind: u32, misc: u16, body: &[u8]) -> Option<Event> {
             let prot = c.u32();
             let _flags = c.u32();
             let exec = prot & libc::PROT_EXEC as u32 != 0;
-            Event::Mmap { pid, start, len, pgoff, path: c.cstr(), exec, kernel, build_id }
+            Event::Mmap {
+                pid,
+                start,
+                len,
+                pgoff,
+                path: c.cstr(),
+                exec,
+                kernel,
+                build_id,
+            }
         }
         3 => {
             let (pid, tid) = (c.u32() as i32, c.u32() as i32);
-            Event::Comm { pid, tid, name: c.cstr(), exec: misc & MISC_COMM_EXEC != 0 }
-        }
-        4 | 7 => {
-            let (pid, ppid, tid) = (c.u32() as i32, c.u32() as i32, c.u32() as i32);
-            if kind == 7 {
-                Event::Fork { pid, ppid, tid }
-            } else {
-                Event::Exit { pid, tid }
+            Event::Comm {
+                pid,
+                tid,
+                name: c.cstr(),
+                exec: misc & MISC_COMM_EXEC != 0,
             }
+        }
+        7 => {
+            let (pid, ppid, tid) = (c.u32() as i32, c.u32() as i32, c.u32() as i32);
+            Event::Fork { pid, ppid, tid }
         }
         2 => {
             c.u64();
             Event::Lost { count: c.u64() }
         }
-        11 => Event::Aux { offset: c.u64(), size: c.u64(), flags: c.u64() },
-        12 => Event::ItraceStart { pid: c.u32() as i32, tid: c.u32() as i32 },
-        14 => Event::Switch { out: misc & MISC_SWITCH_OUT != 0, other_pid: -1, other_tid: -1 },
+        11 => Event::Aux {
+            offset: c.u64(),
+            size: c.u64(),
+            flags: c.u64(),
+        },
+        12 => Event::ItraceStart {
+            pid: c.u32() as i32,
+            tid: c.u32() as i32,
+        },
+        14 => Event::Switch {
+            out: misc & MISC_SWITCH_OUT != 0,
+            other_tid: -1,
+        },
         15 => {
-            let (other_pid, other_tid) = (c.u32() as i32, c.u32() as i32);
-            Event::Switch { out: misc & MISC_SWITCH_OUT != 0, other_pid, other_tid }
-        }
-        17 => {
-            let (addr, len, _ty, flags) = (c.u64(), c.u32(), c.u16(), c.u16());
-            Event::Ksymbol { addr, len, name: c.cstr(), unregister: flags & 1 != 0 }
-        }
-        20 => {
-            let (addr, old_len, new_len) = (c.u64(), c.u16() as usize, c.u16() as usize);
-            let old = c.bytes(old_len).to_vec();
-            let new = c.bytes(new_len).to_vec();
-            Event::TextPoke { addr, old, new }
+            let _other_pid = c.u32();
+            Event::Switch {
+                out: misc & MISC_SWITCH_OUT != 0,
+                other_tid: c.u32() as i32,
+            }
         }
         _ => return None,
     };
@@ -386,6 +455,8 @@ fn parse_pt_info(body: &[u8]) -> PtInfo {
     // MTC_BIT=10 MTC_FREQ_BITS=11 TSC_CTC_N=12 TSC_CTC_D=13 CYC_BIT=14
     // MAX_NONTURBO_RATIO=15 FILTER_STR_LEN=16
     PtInfo {
+        pmu_type: p[0] as u32,
+        mtc_freq_mask: p[11],
         tsc_ctc_ratio_n: p[12] as u32,
         tsc_ctc_ratio_d: p[13] as u32,
         max_nonturbo_ratio: p[15] as u8,
@@ -394,16 +465,13 @@ fn parse_pt_info(body: &[u8]) -> PtInfo {
 }
 
 impl PerfData {
-    /// The intel_pt event attribute (the one whose events fill the AUX area).
-    pub fn pt_attr(&self) -> Option<&Attr> {
-        let pmu_type = std::fs::read_to_string("/sys/bus/event_source/devices/intel_pt/type").ok();
-        let pmu_type: Option<u32> = pmu_type.and_then(|s| s.trim().parse().ok());
-        self.attrs.iter().find(|a| Some(a.kind) == pmu_type).or_else(|| self.attrs.first())
-    }
-
-    /// intel_pt `mtc_period` lives in attr.config bits 14..17.
-    pub fn mtc_freq(&self) -> u8 {
-        self.pt_attr().map_or(0, |a| ((a.config >> 14) & 0xf) as u8)
+    /// The intel_pt `mtc_period` the trace was recorded with, from the PT
+    /// event's config (both as AUXTRACE_INFO describes them).
+    pub fn mtc_freq(&self) -> Option<u8> {
+        let pt = self.pt?;
+        let attr = self.attrs.iter().find(|a| a.kind == pt.pmu_type)?;
+        let mask = pt.mtc_freq_mask;
+        Some(((attr.config & mask) >> mask.trailing_zeros().min(63)) as u8)
     }
 }
 
@@ -419,7 +487,11 @@ fn parse_build_ids(sec: &[u8]) -> HashMap<String, Vec<u8>> {
         let mut c = Cursor::new(&sec[pos + 8..pos + size]);
         c.u32(); // pid
         let raw = c.bytes(24);
-        let len = if misc & (1 << 15) != 0 { raw[20] as usize } else { 20 };
+        let len = if misc & (1 << 15) != 0 {
+            raw[20] as usize
+        } else {
+            20
+        };
         out.insert(c.cstr(), raw[..len.min(20)].to_vec());
         pos += size;
     }
@@ -431,8 +503,16 @@ fn parse_cpuid(sec: &[u8]) -> Option<(u16, u8, u8)> {
     let mut c = Cursor::new(sec);
     let len = c.u32() as usize;
     let s = String::from_utf8_lossy(c.bytes(len));
-    let mut parts = s.trim_end_matches('\0').split(',').skip(1).map(|p| p.trim().parse::<u32>().ok());
-    Some((parts.next()?? as u16, parts.next()?? as u8, parts.next()?? as u8))
+    let mut parts = s
+        .trim_end_matches('\0')
+        .split(',')
+        .skip(1)
+        .map(|p| p.trim().parse::<u32>().ok());
+    Some((
+        parts.next()?? as u16,
+        parts.next()?? as u8,
+        parts.next()?? as u8,
+    ))
 }
 
 #[cfg(test)]
@@ -440,19 +520,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn time_conv_roundtrip() {
-        let tc = TimeConv { shift: 31, mult: 1_310_720_000, zero: 12345 };
-        for tsc in [0u64, 1, 1 << 40, 123_456_789_012] {
-            let ns = tc.tsc_to_ns(tsc);
-            let back = tc.ns_to_tsc(ns);
-            assert!(back.abs_diff(tsc) <= 2, "{tsc} -> {ns} -> {back}");
-        }
-    }
-
-    #[test]
     fn sample_id_trailer() {
-        let attrs =
-            vec![Attr { kind: 0, config: 0, sample_type: SAMPLE_TID | SAMPLE_TIME | SAMPLE_CPU, flags: 0, ids: vec![] }];
+        let attrs = vec![Attr {
+            kind: 0,
+            config: 0,
+            sample_type: SAMPLE_TID | SAMPLE_TIME | SAMPLE_CPU,
+            ids: vec![],
+        }];
         let layout = IdLayout::new(&attrs);
         let mut body = vec![0xaa; 4];
         body.extend(7u32.to_le_bytes());
@@ -461,6 +535,14 @@ mod tests {
         body.extend(3u32.to_le_bytes());
         body.extend(0u32.to_le_bytes());
         let id = layout.sample_id(&body, 14);
-        assert_eq!(id, SampleId { pid: 7, tid: 8, time: 99, cpu: 3 });
+        assert_eq!(
+            id,
+            SampleId {
+                pid: 7,
+                tid: 8,
+                time: 99,
+                cpu: 3
+            }
+        );
     }
 }

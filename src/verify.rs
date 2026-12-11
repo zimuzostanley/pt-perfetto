@@ -7,9 +7,10 @@ use crate::writer::CATEGORY;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Every PT slice boundary must lie inside a Running interval of its thread
-/// (from sched_switch), and outside that thread's syscalls (user code cannot
-/// run during a syscall).
+/// Per thread with PT slices: every slice boundary must lie inside a
+/// Running interval of that thread (from sched_switch), and outside its
+/// syscalls (user code cannot run during a syscall). One CSV row per thread:
+/// tid, name, boundaries, in Running, in a syscall, has scheduler data.
 fn query() -> String {
     format!(
         r#"
@@ -20,9 +21,7 @@ SELECT row_number() OVER () AS id, ts, 1 AS dur, utid FROM (
   SELECT s.ts AS ts, t.utid FROM slice s JOIN thread_track t ON s.track_id = t.id WHERE s.category = '{CATEGORY}'
   UNION ALL
   SELECT s.ts + max(s.dur, 1) - 1, t.utid FROM slice s JOIN thread_track t ON s.track_id = t.id WHERE s.category = '{CATEGORY}'
-)
--- Only threads the scheduler data knows about.
-WHERE utid IN (SELECT DISTINCT utid FROM thread_state);
+);
 
 CREATE PERFETTO TABLE _running AS
 SELECT id, ts, dur, utid FROM thread_state WHERE state = 'Running' AND dur > 0;
@@ -32,12 +31,19 @@ SELECT s.id, s.ts + 1 AS ts, s.dur - 2 AS dur, t.utid
 FROM slice s JOIN thread_track t ON s.track_id = t.id
 WHERE s.name GLOB 'sys_*' AND s.dur > 2;
 
-SELECT printf('%d %d %d %d %d',
-  (SELECT count(*) FROM slice WHERE category = '{CATEGORY}'),
-  (SELECT count(*) FROM _pt_points),
-  (SELECT count(DISTINCT id_0) FROM _interval_intersect!((_pt_points, _running), (utid))),
-  (SELECT count(DISTINCT id_0) FROM _interval_intersect!((_pt_points, _syscalls), (utid))),
-  (SELECT count(*) FROM _syscalls)) AS result;
+CREATE PERFETTO TABLE _in_running AS
+SELECT DISTINCT id_0 AS id FROM _interval_intersect!((_pt_points, _running), (utid));
+
+CREATE PERFETTO TABLE _in_syscall AS
+SELECT DISTINCT id_0 AS id FROM _interval_intersect!((_pt_points, _syscalls), (utid));
+
+SELECT t.tid, replace(coalesce(t.name, ''), ',', ' ') AS name,
+  count(*) AS points,
+  sum(p.id IN (SELECT id FROM _in_running)) AS running,
+  sum(p.id IN (SELECT id FROM _in_syscall)) AS in_syscall,
+  p.utid IN (SELECT utid FROM thread_state) AS has_sched
+FROM _pt_points p JOIN thread t USING (utid)
+GROUP BY p.utid ORDER BY points DESC;
 "#
     )
 }
@@ -60,46 +66,103 @@ pub fn find_trace_processor(explicit: Option<&Path>) -> Option<PathBuf> {
 /// `trace` is a merged trace, or a record directory holding trace.pftrace.gz.
 pub fn verify(trace: &Path, tp: Option<&Path>) -> Result<bool> {
     let in_dir = trace.join("trace.pftrace.gz");
-    let trace = if trace.is_dir() { in_dir.as_path() } else { trace };
+    let trace = if trace.is_dir() {
+        in_dir.as_path()
+    } else {
+        trace
+    };
     let Some(tp) = find_trace_processor(tp) else {
         bail!("trace_processor_shell not found (use --tp or $TRACE_PROCESSOR)");
     };
     let sql = std::env::temp_dir().join(format!("pt-perfetto-verify-{}.sql", std::process::id()));
     std::fs::write(&sql, query())?;
-    let out = Command::new(&tp).arg("-q").arg(&sql).arg(trace).output().context(|| format!("run {}", tp.display()));
+    let out = Command::new(&tp)
+        .arg("-q")
+        .arg(&sql)
+        .arg(trace)
+        .output()
+        .context(|| format!("run {}", tp.display()));
     let _ = std::fs::remove_file(&sql);
     let out = out?;
+    if !out.status.success() {
+        bail!(
+            "{} failed:\n{}",
+            tp.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout.lines().rev().map(|l| l.trim().trim_matches('"')).find(|l| l.split(' ').count() == 5);
-    let Some(nums) = line.map(|l| l.split(' ').filter_map(|v| v.parse::<u64>().ok()).collect::<Vec<_>>()) else {
-        bail!("unexpected trace_processor output:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-    };
-    let [slices, points, running, in_syscall, syscalls] = nums[..] else { bail!("unexpected trace_processor output: {stdout}") };
-
-    if slices == 0 {
+    let threads: Vec<Thread> = stdout.lines().filter_map(Thread::parse).collect();
+    if threads.is_empty() {
         println!("FAIL: no PT slices in {}", trace.display());
         return Ok(false);
     }
-    if points == 0 {
+
+    let (checked, unchecked): (Vec<&Thread>, Vec<&Thread>) =
+        threads.iter().partition(|t| t.has_sched);
+    if checked.is_empty() {
         println!("FAIL: no scheduler data for the traced threads (was the system trace recorded?)");
         return Ok(false);
     }
-    let pct = |n: u64| 100.0 * n as f64 / points as f64;
-    let sched_ok = pct(running) >= 99.5;
-    println!(
-        "{} scheduler: {running}/{points} slice boundaries inside Running ({:.3}%, need >= 99.5%)",
-        if sched_ok { "ok  " } else { "FAIL" },
-        pct(running)
-    );
-    let sys_ok = syscalls == 0 || pct(in_syscall) <= 0.5;
-    if syscalls == 0 {
-        println!("skip syscalls: no syscall slices in the trace");
-    } else {
-        println!(
-            "{} syscalls: {in_syscall}/{points} slice boundaries inside a syscall of their thread ({:.3}%, need <= 0.5%)",
-            if sys_ok { "ok  " } else { "FAIL" },
-            pct(in_syscall)
-        );
+    let mut ok = true;
+    let pct = |n: u64, of: u64| 100.0 * n as f64 / of.max(1) as f64;
+    for t in &checked {
+        let sched_ok = pct(t.running, t.points) >= 99.5;
+        let sys_ok = pct(t.in_syscall, t.points) <= 0.5;
+        ok &= sched_ok && sys_ok;
+        if !(sched_ok && sys_ok) {
+            println!(
+                "FAIL tid {} ({}): {:.3}% of {} slice boundaries inside Running (need >= 99.5%), {:.3}% inside a syscall (need <= 0.5%)",
+                t.tid, t.name, pct(t.running, t.points), t.points, pct(t.in_syscall, t.points)
+            );
+        }
     }
-    Ok(sched_ok && sys_ok)
+    let total = |f: fn(&Thread) -> u64| checked.iter().map(|t| f(t)).sum::<u64>();
+    let (points, running, in_syscall) = (
+        total(|t| t.points),
+        total(|t| t.running),
+        total(|t| t.in_syscall),
+    );
+    println!(
+        "{} {} threads: {running}/{points} slice boundaries inside Running ({:.3}%), {in_syscall} inside a syscall ({:.3}%)",
+        if ok { "ok  " } else { "FAIL" },
+        checked.len(),
+        pct(running, points),
+        pct(in_syscall, points)
+    );
+    if !unchecked.is_empty() {
+        let names: Vec<String> = unchecked
+            .iter()
+            .map(|t| format!("{} ({})", t.tid, t.name))
+            .collect();
+        println!("not checked (no scheduler data): {}", names.join(", "));
+    }
+    Ok(ok)
+}
+
+struct Thread {
+    tid: i64,
+    name: String,
+    points: u64,
+    running: u64,
+    in_syscall: u64,
+    has_sched: bool,
+}
+
+impl Thread {
+    /// One CSV row of the query (the header and other lines do not parse).
+    fn parse(line: &str) -> Option<Thread> {
+        let f: Vec<&str> = line.split(',').map(|v| v.trim_matches('"')).collect();
+        let [tid, name, points, running, in_syscall, has_sched] = f[..] else {
+            return None;
+        };
+        Some(Thread {
+            tid: tid.parse().ok()?,
+            name: name.to_string(),
+            points: points.parse().ok()?,
+            running: running.parse().ok()?,
+            in_syscall: in_syscall.parse().ok()?,
+            has_sched: has_sched == "1",
+        })
+    }
 }

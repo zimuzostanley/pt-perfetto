@@ -43,16 +43,25 @@ impl Strings {
             return i;
         }
         self.table.push(s.to_string());
-        self.index.insert(s.to_string(), self.table.len() as i64 - 1);
+        self.index
+            .insert(s.to_string(), self.table.len() as i64 - 1);
         self.table.len() as i64 - 1
     }
 }
 
 impl ProfileSink {
     pub fn write(&self, out: &Path, trie: &Trie, space: &AddrSpace) -> Result<()> {
-        let bytes = self.encode(trie, |k| (space.func_name(k), space.binaries.get(k.bin as usize).map(|b| b.path.clone())));
+        let bytes = self.encode(trie, |k| {
+            (
+                space.func_name(k),
+                space.binaries.get(k.bin as usize).map(|b| b.path.clone()),
+            )
+        });
         let tmp = out.with_extension("tmp");
-        let mut gz = GzEncoder::new(std::fs::File::create(&tmp).context(|| format!("create {}", tmp.display()))?, Compression::default());
+        let mut gz = GzEncoder::new(
+            std::fs::File::create(&tmp).context(|| format!("create {}", tmp.display()))?,
+            Compression::default(),
+        );
         gz.write_all(&bytes)?;
         gz.finish()?;
         std::fs::rename(&tmp, out).context(|| format!("rename to {}", out.display()))?;
@@ -60,7 +69,11 @@ impl ProfileSink {
     }
 
     /// Encodes perftools.profiles.Profile. `describe` gives (name, binary path).
-    fn encode(&self, trie: &Trie, describe: impl Fn(FuncKey) -> (String, Option<String>)) -> Vec<u8> {
+    fn encode(
+        &self,
+        trie: &Trie,
+        describe: impl Fn(FuncKey) -> (String, Option<String>),
+    ) -> Vec<u8> {
         let mut strings = Strings::default();
         strings.id("");
         let mut p = Encoder::new();
@@ -105,7 +118,10 @@ impl ProfileSink {
             let (name, file) = describe(func);
             let (name, file) = (strings.id(&name), strings.id(file.as_deref().unwrap_or("")));
             p.message(5, |f| {
-                f.uint(1, i as u64 + 1).int(2, name).int(3, name).int(4, file);
+                f.uint(1, i as u64 + 1)
+                    .int(2, name)
+                    .int(3, name)
+                    .int(4, file);
             });
         }
         let default_type = strings.id("self_time");
@@ -120,7 +136,7 @@ impl ProfileSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{fields, packed_varints};
+    use crate::proto::read::{fields, packed_varints};
 
     #[test]
     fn counts_and_self_time_per_path() {
@@ -129,7 +145,15 @@ mod tests {
         let na = trie.child(0, a);
         let nab = trie.child(na, b);
         let mut sink = ProfileSink::default();
-        let slice = |node, self_ns| Slice { tid: 1, func: a, begin: 0, end: 0, depth: 0, self_ns, node };
+        let slice = |node, self_ns| Slice {
+            tid: 1,
+            func: a,
+            begin: 0,
+            end: 0,
+            depth: 0,
+            self_ns,
+            node,
+        };
         sink.slice(&slice(nab, 5));
         sink.slice(&slice(nab, 7));
         sink.slice(&slice(na, 30));
@@ -151,6 +175,9 @@ mod tests {
             })
             .collect();
         // Path a: 1 call, 30 ns; path a->b (leaf first): 2 calls, 12 ns.
-        assert_eq!(samples, vec![(vec![1], vec![1, 30]), (vec![2, 1], vec![2, 12])]);
+        assert_eq!(
+            samples,
+            vec![(vec![1], vec![1, 30]), (vec![2, 1], vec![2, 12])]
+        );
     }
 }

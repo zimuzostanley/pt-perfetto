@@ -4,19 +4,25 @@
 //! Pure logic, no I/O and no symbols: everything is keyed by `FuncKey`.
 
 use crate::addrspace::FuncKey;
-use std::collections::HashMap;
+use crate::util::FastMap;
 
 /// How a run of code inside one function ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     /// Fell through or jumped; the next code may be in another function.
     Next,
-    Call { ret: u64 },
+    Call {
+        ret: u64,
+    },
     Ret,
     /// `syscall`/`int n`: enters the kernel, returns to `ret`.
-    Syscall { ret: u64 },
+    Syscall {
+        ret: u64,
+    },
     /// Interrupt or exception taken at this point; returns to `ret`.
-    Interrupt { ret: u64 },
+    Interrupt {
+        ret: u64,
+    },
     /// `iret`/`sysret`.
     Iret,
 }
@@ -87,12 +93,21 @@ pub trait Sink {
 #[derive(Default)]
 pub struct Trie {
     pub nodes: Vec<(u32, FuncKey)>,
-    index: HashMap<(u32, FuncKey), u32>,
+    index: FastMap<(u32, FuncKey), u32>,
 }
 
 impl Trie {
     pub fn new() -> Trie {
-        Trie { nodes: vec![(0, FuncKey { bin: u32::MAX, addr: 0 })], index: HashMap::new() }
+        Trie {
+            nodes: vec![(
+                0,
+                FuncKey {
+                    bin: u32::MAX,
+                    addr: 0,
+                },
+            )],
+            index: FastMap::default(),
+        }
     }
 
     pub fn child(&mut self, parent: u32, func: FuncKey) -> u32 {
@@ -103,6 +118,7 @@ impl Trie {
     }
 
     /// Functions from the root down to `node`.
+    #[cfg(test)]
     pub fn path(&self, mut node: u32) -> Vec<FuncKey> {
         let mut out = vec![];
         while node != 0 {
@@ -123,6 +139,9 @@ struct Frame {
     begin: u64,
     child_ns: u64,
     node: u32,
+    /// Entered asynchronously (signal handler, or its return trampoline):
+    /// no call was seen, so its return goes to an unknown place.
+    async_entry: bool,
 }
 
 /// Kernel entry (syscall, interrupt, exception). Returns never pop below `floor`.
@@ -151,6 +170,11 @@ pub struct Stats {
     pub losses: u64,
     /// Returns into callers whose frames were lost in a data loss.
     pub ret_into_lost: u64,
+    /// Returns out of signal handlers (into the sigreturn trampoline).
+    pub async_returns: u64,
+    /// Elements earlier than the one before them (clamped): a sign of
+    /// misattributed or misordered runs.
+    pub backward_ts: u64,
 }
 
 impl Stats {
@@ -167,6 +191,8 @@ impl Stats {
         self.iret_mismatch += o.iret_mismatch;
         self.losses += o.losses;
         self.ret_into_lost += o.ret_into_lost;
+        self.async_returns += o.async_returns;
+        self.backward_ts += o.backward_ts;
     }
 }
 
@@ -177,9 +203,6 @@ pub struct StackBuilder {
     /// How the previous code element ended.
     pending: End,
     resumed: bool,
-    /// False until we have seen the true bottom of the stack (never, when
-    /// attached mid-run; again false after data loss).
-    bottom_known: bool,
     /// Begin time and total duration of bottom frames closed while the bottom
     /// was unknown; a caller adopted later spans them.
     orphans: Option<(u64, u64)>,
@@ -198,7 +221,6 @@ impl StackBuilder {
             exceptions: vec![],
             pending: End::Next,
             resumed: false,
-            bottom_known: false,
             orphans: None,
             loss_depth: None,
             last_ts: 0,
@@ -206,12 +228,10 @@ impl StackBuilder {
         }
     }
 
-    /// Marks the stack bottom as known, e.g. when tracing from exec.
-    pub fn set_bottom_known(&mut self) {
-        self.bottom_known = true;
-    }
-
     pub fn push(&mut self, e: &Element, trie: &mut Trie, sink: &mut dyn Sink) {
+        if e.ts < self.last_ts {
+            self.stats.backward_ts += 1;
+        }
         let ts = e.ts.max(self.last_ts);
         match e.item {
             Item::Code(c) => self.code(&c, ts, trie, sink),
@@ -230,7 +250,7 @@ impl StackBuilder {
                 self.exceptions.clear();
                 self.pending = End::Next;
                 self.resumed = true;
-                self.loss_depth = Some(self.frames.len());
+                self.loss_depth = Some(self.frames.len()).filter(|&d| d > 0);
                 self.stats.losses += 1;
             }
         }
@@ -276,14 +296,42 @@ impl StackBuilder {
     }
 
     fn push_frame(&mut self, c: &Code, ret: u64, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
+        self.push_frame_as(c, ret, false, ts, trie, sink);
+    }
+
+    fn push_frame_as(
+        &mut self,
+        c: &Code,
+        ret: u64,
+        async_entry: bool,
+        ts: u64,
+        trie: &mut Trie,
+        sink: &mut dyn Sink,
+    ) {
         let func = c.func.unwrap_or(c.entry);
         let parent = self.frames.last().map_or(0, |f| f.node);
-        if self.frames.len() == self.floor() && !self.bottom_known && self.orphans.is_none() && self.floor() == 0 {
+        if self.frames.is_empty() && self.orphans.is_none() && self.floor() == 0 {
             self.orphans = Some((ts, 0));
         }
         let node = trie.child(parent, func);
-        self.frames.push(Frame { func, symbolized: c.func.is_some(), ret, begin: ts, child_ns: 0, node });
+        self.frames.push(Frame {
+            func,
+            symbolized: c.func.is_some(),
+            ret,
+            begin: ts,
+            child_ns: 0,
+            node,
+            async_entry,
+        });
         sink.begin(self.tid, func, ts);
+    }
+
+    /// The top frame is replaced by `c`'s function, which inherits its return.
+    fn replace_top(&mut self, c: &Code, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
+        let top = self.frames.last().expect("replace_top on an empty stack");
+        let (ret, async_entry) = (top.ret, top.async_entry);
+        self.close_from(self.frames.len() - 1, ts, sink);
+        self.push_frame_as(c, ret, async_entry, ts, trie, sink);
     }
 
     fn continue_or_jump(&mut self, c: &Code, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
@@ -291,9 +339,7 @@ impl StackBuilder {
             Some(top) if self.frames.len() > self.floor() => {
                 if !Self::same_func(top, c) {
                     // Tail call: the new function returns where the old one would have.
-                    let ret = top.ret;
-                    self.close_from(self.frames.len() - 1, ts, sink);
-                    self.push_frame(c, ret, ts, trie, sink);
+                    self.replace_top(c, ts, trie, sink);
                     self.stats.tail_calls += 1;
                 }
             }
@@ -303,19 +349,33 @@ impl StackBuilder {
 
     fn ret(&mut self, c: &Code, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
         let floor = self.floor();
-        if let Some(i) = (floor..self.frames.len()).rev().find(|&i| self.frames[i].ret == c.ip) {
+        if let Some(i) = (floor..self.frames.len())
+            .rev()
+            .find(|&i| self.frames[i].ret == c.ip)
+        {
             self.close_from(i, ts, sink);
             self.stats.ret_by_addr += 1;
             self.continue_or_jump(c, ts, trie, sink);
-        } else if let Some(j) = (floor..self.frames.len()).rev().find(|&j| Self::same_func(&self.frames[j], c)) {
+        } else if let Some(j) = (floor..self.frames.len())
+            .rev()
+            .find(|&j| Self::same_func(&self.frames[j], c))
+        {
             // Returned past frames without matching addresses: longjmp, unwinding.
             self.close_from(j + 1, ts, sink);
             self.stats.ret_by_func += 1;
-        } else if self.loss_depth.is_some_and(|d| self.frames.len() > d.max(floor)) {
+        } else if self.frames.len() > floor && self.frames.last().is_some_and(|f| f.async_entry) {
+            // A signal handler returned into the sigreturn trampoline, which
+            // stays on top until the interrupted code resumes.
+            self.stats.async_returns += 1;
+            self.replace_top(c, ts, trie, sink);
+        } else if self
+            .loss_depth
+            .is_some_and(|d| d > 0 && self.frames.len() > d.max(floor))
+        {
             // Returned into a caller lost in the gap: it takes the top frame's place.
             self.stats.ret_into_lost += 1;
-            self.continue_or_jump(c, ts, trie, sink);
-        } else if !self.bottom_known && floor == 0 {
+            self.replace_top(c, ts, trie, sink);
+        } else if floor == 0 {
             self.adopt_caller(c, ts, trie, sink);
         } else {
             // e.g. `push addr; ret`: a jump in disguise.
@@ -332,21 +392,44 @@ impl StackBuilder {
         self.loss_depth = None;
         // 1 ns before its first child, so it sorts first at equal timestamps;
         // its true start is before tracing began anyway.
-        let (begin, child_ns) = self.orphans.map_or((ts, 0), |(b, ns)| (b.saturating_sub(1), ns));
+        let (begin, child_ns) = self
+            .orphans
+            .map_or((ts, 0), |(b, ns)| (b.saturating_sub(1), ns));
         let func = c.func.unwrap_or(c.entry);
         let node = trie.child(0, func);
-        self.frames.push(Frame { func, symbolized: c.func.is_some(), ret: 0, begin, child_ns, node });
+        self.frames.push(Frame {
+            func,
+            symbolized: c.func.is_some(),
+            ret: 0,
+            begin,
+            child_ns,
+            node,
+            async_entry: false,
+        });
         sink.begin(self.tid, func, begin);
         self.orphans = Some((begin, 0));
         self.stats.callers_adopted += 1;
     }
 
-    fn enter_kernel(&mut self, c: &Code, ret: u64, sync: bool, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
+    fn enter_kernel(
+        &mut self,
+        c: &Code,
+        ret: u64,
+        sync: bool,
+        ts: u64,
+        trie: &mut Trie,
+        sink: &mut dyn Sink,
+    ) {
         if !c.kernel {
             // Kernel not traced: we only see user code continue.
             return self.continue_or_jump(c, ts, trie, sink);
         }
-        self.exceptions.push(ExceptionFrame { floor: self.frames.len(), ret, sync, handler_seen: false });
+        self.exceptions.push(ExceptionFrame {
+            floor: self.frames.len(),
+            ret,
+            sync,
+            handler_seen: false,
+        });
         self.push_frame(c, 0, ts, trie, sink);
     }
 
@@ -362,7 +445,11 @@ impl StackBuilder {
             }
             None => {
                 // Entered the kernel before tracing started: drop kernel frames.
-                let user = self.frames.iter().rposition(|f| !is_kernel_key(f)).map_or(0, |i| i + 1);
+                let user = self
+                    .frames
+                    .iter()
+                    .rposition(|f| !is_kernel_key(f))
+                    .map_or(0, |i| i + 1);
                 self.close_from(user, ts, sink);
             }
         }
@@ -379,6 +466,8 @@ impl StackBuilder {
                 self.close_from(floor, ts, sink);
                 self.exceptions.pop();
                 self.stats.out_of_view_traps += 1;
+                // At the return address, or just past it if the trap
+                // re-executed or skipped that one instruction (<= 15 bytes).
                 if (ret..ret + 16).contains(&c.ip) {
                     self.stats.resumed_in_place += 1;
                     return self.continue_or_jump(c, ts, trie, sink);
@@ -400,19 +489,26 @@ impl StackBuilder {
         }
         if Self::same_func(self.frames.last().unwrap(), c) {
             self.stats.resumed_in_place += 1;
-        } else if let Some(j) = (floor..self.frames.len()).rev().find(|&j| Self::same_func(&self.frames[j], c)) {
+        } else if let Some(j) = (floor..self.frames.len())
+            .rev()
+            .find(|&j| Self::same_func(&self.frames[j], c))
+        {
             // e.g. back from a signal handler into an interrupted function.
             self.close_from(j + 1, ts, sink);
             self.stats.resumed_deeper += 1;
         } else {
-            // Asynchronous entry (signal handler) on top of the interrupted stack.
-            self.push_frame(c, 0, ts, trie, sink);
+            // Asynchronous entry (signal handler) on top of the interrupted
+            // stack; after a loss, more likely a callee of a lost caller.
+            let after_loss = self.loss_depth == Some(self.frames.len());
+            self.push_frame_as(c, 0, !after_loss, ts, trie, sink);
             self.stats.resumed_elsewhere += 1;
         }
     }
 
     /// Closes frames `i..` (top first) at `ts`.
     fn close_from(&mut self, i: usize, ts: u64, sink: &mut dyn Sink) {
+        // Frames below `i` stay; any frame pushed later was seen being called.
+        self.loss_depth = self.loss_depth.map(|d| d.min(i)).filter(|&d| d > 0);
         while self.frames.len() > i {
             let f = self.frames.pop().unwrap();
             let end = ts.max(f.begin);
@@ -467,23 +563,33 @@ mod tests {
         FuncKey { bin: 0, addr }
     }
     fn k(addr: u64) -> FuncKey {
-        FuncKey { bin: crate::addrspace::KERNEL_BIN, addr }
+        FuncKey {
+            bin: crate::addrspace::KERNEL_BIN,
+            addr,
+        }
     }
 
     /// Code in function `func` at `ip`, ending with `end`.
     fn code(ts: u64, func: FuncKey, ip: u64, end: End) -> Element {
         let kernel = func.bin == crate::addrspace::KERNEL_BIN;
-        Element { ts, item: Item::Code(Code { func: Some(func), entry: func, ip, ninsn: 1, end, kernel }) }
+        Element {
+            ts,
+            item: Item::Code(Code {
+                func: Some(func),
+                entry: func,
+                ip,
+                ninsn: 1,
+                end,
+                kernel,
+            }),
+        }
     }
     fn at(ts: u64, item: Item) -> Element {
         Element { ts, item }
     }
 
-    fn run(elems: &[Element], bottom_known: bool) -> (Vec<(u64, u64, u64, u32)>, Stats) {
+    fn run(elems: &[Element]) -> (Vec<(u64, u64, u64, u32)>, Stats) {
         let mut b = StackBuilder::new(1);
-        if bottom_known {
-            b.set_bottom_known();
-        }
         let (mut trie, mut sink) = (Trie::new(), Collect::default());
         for e in elems {
             b.push(e, &mut trie, &mut sink);
@@ -491,24 +597,30 @@ mod tests {
         b.finish(&mut sink);
         // Output order: by begin, longer first; for equal intervals the outer
         // slice closed later.
-        let mut out: Vec<_> =
-            sink.slices.iter().enumerate().map(|(i, s)| (s.begin, std::cmp::Reverse(s.end), std::cmp::Reverse(i), s)).collect();
+        let mut out: Vec<_> = sink
+            .slices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.begin, std::cmp::Reverse(s.end), std::cmp::Reverse(i), s))
+            .collect();
         out.sort_by_key(|t| (t.0, t.1, t.2));
-        (out.iter().map(|t| (t.3.func.addr, t.3.begin, t.3.end, t.3.depth)).collect(), b.stats)
+        (
+            out.iter()
+                .map(|t| (t.3.func.addr, t.3.begin, t.3.end, t.3.depth))
+                .collect(),
+            b.stats,
+        )
     }
 
     // main(0x100) calls a(0x200) at 10, a returns at 20 to 0x105, main ends at 30.
     #[test]
     fn call_and_return_by_address() {
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
-                code(10, f(0x200), 0x200, End::Ret),
-                code(20, f(0x100), 0x105, End::Next),
-                code(30, f(0x100), 0x110, End::Next),
-            ],
-            true,
-        );
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(10, f(0x200), 0x200, End::Ret),
+            code(20, f(0x100), 0x105, End::Next),
+            code(30, f(0x100), 0x110, End::Next),
+        ]);
         assert_eq!(s, vec![(0x100, 0, 30, 0), (0x200, 10, 20, 1)]);
         assert_eq!(st.ret_by_addr, 1);
     }
@@ -516,78 +628,65 @@ mod tests {
     #[test]
     fn tail_call_replaces_frame_and_keeps_return_address() {
         // main calls a; a tail-jumps to b; b returns to main.
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
-                code(10, f(0x200), 0x200, End::Next),
-                code(15, f(0x300), 0x300, End::Ret),
-                code(20, f(0x100), 0x105, End::Next),
-            ],
-            true,
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(10, f(0x200), 0x200, End::Next),
+            code(15, f(0x300), 0x300, End::Ret),
+            code(20, f(0x100), 0x105, End::Next),
+        ]);
+        assert_eq!(
+            s,
+            vec![(0x100, 0, 20, 0), (0x200, 10, 15, 1), (0x300, 15, 20, 1)]
         );
-        assert_eq!(s, vec![(0x100, 0, 20, 0), (0x200, 10, 15, 1), (0x300, 15, 20, 1)]);
         assert_eq!((st.tail_calls, st.ret_by_addr), (1, 1));
     }
 
     #[test]
     fn caller_adopted_when_trace_starts_mid_function() {
         // Trace starts inside a(0x200), which calls c, then returns to unseen main.
-        let (s, st) = run(
-            &[
-                code(5, f(0x200), 0x210, End::Call { ret: 0x215 }),
-                code(6, f(0x400), 0x400, End::Ret),
-                code(7, f(0x200), 0x215, End::Ret),
-                code(10, f(0x100), 0x105, End::Next),
-                code(12, f(0x100), 0x110, End::Next),
-            ],
-            false,
-        );
+        let (s, st) = run(&[
+            code(5, f(0x200), 0x210, End::Call { ret: 0x215 }),
+            code(6, f(0x400), 0x400, End::Ret),
+            code(7, f(0x200), 0x215, End::Ret),
+            code(10, f(0x100), 0x105, End::Next),
+            code(12, f(0x100), 0x110, End::Next),
+        ]);
         // main spans from the start of the trace (1 ns earlier, to sort first) and contains a.
-        assert_eq!(s, vec![(0x100, 4, 12, 0), (0x200, 5, 10, 0), (0x400, 6, 7, 1)]);
-        assert_eq!(st.callers_adopted, 1);
-    }
-
-    #[test]
-    fn unmatched_return_with_known_bottom_is_a_jump() {
-        let (s, st) = run(
-            &[code(0, f(0x100), 0x100, End::Ret), code(10, f(0x200), 0x250, End::Next), code(20, f(0x200), 0x260, End::Next)],
-            true,
+        assert_eq!(
+            s,
+            vec![(0x100, 4, 12, 0), (0x200, 5, 10, 0), (0x400, 6, 7, 1)]
         );
-        assert_eq!(s, vec![(0x100, 0, 10, 0), (0x200, 10, 20, 0)]);
-        assert_eq!((st.ret_as_jump, st.callers_adopted), (1, 0));
+        assert_eq!(st.callers_adopted, 1);
     }
 
     #[test]
     fn longjmp_returns_by_function() {
         // main -> a -> b; b "returns" straight into main at an unexpected address.
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
-                code(1, f(0x200), 0x200, End::Call { ret: 0x205 }),
-                code(2, f(0x300), 0x300, End::Ret),
-                code(3, f(0x100), 0x180, End::Next),
-                code(4, f(0x100), 0x190, End::Next),
-            ],
-            true,
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(1, f(0x200), 0x200, End::Call { ret: 0x205 }),
+            code(2, f(0x300), 0x300, End::Ret),
+            code(3, f(0x100), 0x180, End::Next),
+            code(4, f(0x100), 0x190, End::Next),
+        ]);
+        assert_eq!(
+            s,
+            vec![(0x100, 0, 4, 0), (0x200, 1, 3, 1), (0x300, 2, 3, 2)]
         );
-        assert_eq!(s, vec![(0x100, 0, 4, 0), (0x200, 1, 3, 1), (0x300, 2, 3, 2)]);
         assert_eq!(st.ret_by_func, 1);
     }
 
     #[test]
     fn clean_restart_keeps_stack() {
         // read() makes a syscall; user-only trace pauses and resumes in read.
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
-                code(1, f(0x200), 0x200, End::Syscall { ret: 0x202 }),
-                at(2, Item::Pause),
-                at(50, Item::Resume),
-                code(50, f(0x200), 0x202, End::Ret),
-                code(51, f(0x100), 0x105, End::Next),
-            ],
-            true,
-        );
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(1, f(0x200), 0x200, End::Syscall { ret: 0x202 }),
+            at(2, Item::Pause),
+            at(50, Item::Resume),
+            code(50, f(0x200), 0x202, End::Ret),
+            code(51, f(0x100), 0x105, End::Next),
+        ]);
         assert_eq!(s, vec![(0x100, 0, 51, 0), (0x200, 1, 51, 1)]);
         assert_eq!(st.resumed_in_place, 1);
     }
@@ -596,61 +695,104 @@ mod tests {
     fn resume_in_deeper_frame_closes_signal_handler() {
         // main -> work; signal handler runs (resume elsewhere), then sigreturn
         // resumes inside work.
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
-                code(1, f(0x200), 0x200, End::Next),
-                at(2, Item::Pause),
-                at(3, Item::Resume),
-                code(3, f(0x900), 0x900, End::Next),
-                at(4, Item::Pause),
-                at(5, Item::Resume),
-                code(5, f(0x200), 0x210, End::Next),
-                code(6, f(0x200), 0x220, End::Next),
-            ],
-            true,
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(1, f(0x200), 0x200, End::Next),
+            at(2, Item::Pause),
+            at(3, Item::Resume),
+            code(3, f(0x900), 0x900, End::Next),
+            at(4, Item::Pause),
+            at(5, Item::Resume),
+            code(5, f(0x200), 0x210, End::Next),
+            code(6, f(0x200), 0x220, End::Next),
+        ]);
+        assert_eq!(
+            s,
+            vec![(0x100, 0, 6, 0), (0x200, 1, 6, 1), (0x900, 3, 5, 2)]
         );
-        assert_eq!(s, vec![(0x100, 0, 6, 0), (0x200, 1, 6, 1), (0x900, 3, 5, 2)]);
         assert_eq!((st.resumed_elsewhere, st.resumed_deeper), (1, 1));
+    }
+
+    #[test]
+    fn signal_handler_returns_into_trampoline() {
+        // main -> work; a signal handler (0x900) runs, calls h2, returns into
+        // the sigreturn trampoline (0x950, never called), then work resumes.
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(1, f(0x200), 0x200, End::Next),
+            at(2, Item::Pause),
+            at(3, Item::Resume),
+            code(3, f(0x900), 0x900, End::Call { ret: 0x905 }),
+            code(4, f(0xa00), 0xa00, End::Ret),
+            code(5, f(0x900), 0x905, End::Ret),
+            code(6, f(0x950), 0x950, End::Syscall { ret: 0x952 }),
+            at(7, Item::Pause),
+            at(8, Item::Resume),
+            code(8, f(0x200), 0x210, End::Next),
+            code(9, f(0x200), 0x220, End::Next),
+        ]);
+        assert_eq!(
+            s,
+            vec![
+                (0x100, 0, 9, 0),
+                (0x200, 1, 9, 1),
+                (0x900, 3, 6, 2),
+                (0xa00, 4, 5, 3),
+                (0x950, 6, 8, 2)
+            ]
+        );
+        assert_eq!(
+            (st.async_returns, st.callers_adopted, st.resumed_deeper),
+            (1, 0, 1)
+        );
     }
 
     #[test]
     fn loss_keeps_stack_and_reconnects() {
         // main -> a -> b; data lost while b called x, which called c. We resume
         // in c, return into x (never seen), then into b, then a.
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
-                code(1, f(0x200), 0x200, End::Call { ret: 0x205 }),
-                code(2, f(0x300), 0x300, End::Next),
-                at(3, Item::Lost(Loss::Overflow)),
-                code(10, f(0x500), 0x500, End::Ret),
-                code(11, f(0x600), 0x610, End::Ret),
-                code(12, f(0x300), 0x310, End::Ret),
-                code(13, f(0x200), 0x205, End::Next),
-            ],
-            false,
-        );
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(1, f(0x200), 0x200, End::Call { ret: 0x205 }),
+            code(2, f(0x300), 0x300, End::Next),
+            at(3, Item::Lost(Loss::Overflow)),
+            code(10, f(0x500), 0x500, End::Ret),
+            code(11, f(0x600), 0x610, End::Ret),
+            code(12, f(0x300), 0x310, End::Ret),
+            code(13, f(0x200), 0x205, End::Next),
+        ]);
         assert_eq!(
             s,
-            vec![(0x100, 0, 13, 0), (0x200, 1, 13, 1), (0x300, 2, 13, 2), (0x500, 10, 11, 3), (0x600, 11, 12, 3)]
+            vec![
+                (0x100, 0, 13, 0),
+                (0x200, 1, 13, 1),
+                (0x300, 2, 13, 2),
+                (0x500, 10, 11, 3),
+                (0x600, 11, 12, 3)
+            ]
         );
-        assert_eq!((st.losses, st.ret_into_lost, st.ret_by_func, st.ret_by_addr, st.callers_adopted), (1, 1, 1, 1, 0));
+        assert_eq!(
+            (
+                st.losses,
+                st.ret_into_lost,
+                st.ret_by_func,
+                st.ret_by_addr,
+                st.callers_adopted
+            ),
+            (1, 1, 1, 1, 0)
+        );
     }
 
     #[test]
     fn loss_spanning_returns_closes_frames_at_resume() {
         // main -> a; a returned during the gap and we resume in main: a ends
         // at the resume, the earliest time we know it was gone.
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
-                code(1, f(0x200), 0x200, End::Next),
-                at(2, Item::Lost(Loss::Overflow)),
-                code(10, f(0x100), 0x140, End::Next),
-            ],
-            false,
-        );
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(1, f(0x200), 0x200, End::Next),
+            at(2, Item::Lost(Loss::Overflow)),
+            code(10, f(0x100), 0x140, End::Next),
+        ]);
         assert_eq!(s, vec![(0x100, 0, 10, 0), (0x200, 1, 10, 1)]);
         assert_eq!((st.losses, st.resumed_deeper), (1, 1));
     }
@@ -659,50 +801,49 @@ mod tests {
     fn interrupt_floor_protects_interrupted_stack() {
         // user main -> a; IRQ at 0x205; kernel handler does an unmatched return
         // that must not pop user frames; iret back to 0x205.
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
-                code(1, f(0x200), 0x200, End::Interrupt { ret: 0x205 }),
-                code(2, k(0x1000), 0x1000, End::Ret),
-                code(3, k(0x2000), 0x2000, End::Iret),
-                code(4, f(0x200), 0x205, End::Ret),
-                code(5, f(0x100), 0x105, End::Next),
-            ],
-            true,
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(1, f(0x200), 0x200, End::Interrupt { ret: 0x205 }),
+            code(2, k(0x1000), 0x1000, End::Ret),
+            code(3, k(0x2000), 0x2000, End::Iret),
+            code(4, f(0x200), 0x205, End::Ret),
+            code(5, f(0x100), 0x105, End::Next),
+        ]);
+        assert_eq!(
+            s,
+            vec![
+                (0x100, 0, 5, 0),
+                (0x200, 1, 5, 1),
+                (0x1000, 2, 3, 2),
+                (0x2000, 3, 4, 2)
+            ]
         );
-        assert_eq!(s, vec![(0x100, 0, 5, 0), (0x200, 1, 5, 1), (0x1000, 2, 3, 2), (0x2000, 3, 4, 2)]);
         assert_eq!((st.ret_as_jump, st.ret_by_addr), (1, 1));
     }
 
     #[test]
     fn out_of_view_trap_resumes_in_place() {
         // A trap whose handler is not traced (VMEXIT/SMI): clean restart at ret.
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Syscall { ret: 0x102 }),
-                code(1, k(0x1000), 0x1000, End::Next), // kernel entry seen
-                code(2, k(0x1000), 0x1010, End::Iret),
-                code(3, f(0x100), 0x102, End::Interrupt { ret: 0x110 }),
-                at(4, Item::Pause),
-                at(9, Item::Resume),
-                code(9, f(0x100), 0x110, End::Next),
-            ],
-            true,
-        );
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Syscall { ret: 0x102 }),
+            code(1, k(0x1000), 0x1000, End::Next), // kernel entry seen
+            code(2, k(0x1000), 0x1010, End::Iret),
+            code(3, f(0x100), 0x102, End::Interrupt { ret: 0x110 }),
+            at(4, Item::Pause),
+            at(9, Item::Resume),
+            code(9, f(0x100), 0x110, End::Next),
+        ]);
         assert_eq!(s, vec![(0x100, 0, 9, 0), (0x1000, 1, 3, 1)]);
         assert_eq!(st.out_of_view_traps, 0, "interrupt is async, not a trap");
 
-        let (s, st) = run(
-            &[
-                code(0, f(0x100), 0x100, End::Syscall { ret: 0x102 }),
-                at(1, Item::Pause),
-                at(5, Item::Resume),
-                code(5, k(0x1000), 0x1000, End::Next),
-                code(6, k(0x1000), 0x1010, End::Iret),
-                code(7, f(0x100), 0x102, End::Next),
-            ],
-            true,
-        );
+        let (s, st) = run(&[
+            code(0, f(0x100), 0x100, End::Syscall { ret: 0x102 }),
+            at(1, Item::Pause),
+            at(5, Item::Resume),
+            code(5, k(0x1000), 0x1000, End::Next),
+            code(6, k(0x1000), 0x1010, End::Iret),
+            code(7, f(0x100), 0x102, End::Next),
+        ]);
         assert_eq!(s, vec![(0x100, 0, 7, 0), (0x1000, 5, 7, 1)]);
         assert_eq!(st.out_of_view_traps, 0);
     }
@@ -710,12 +851,16 @@ mod tests {
     #[test]
     fn out_of_view_trap_closed_when_handler_not_traced() {
         let mut b = StackBuilder::new(1);
-        b.set_bottom_known();
         let (mut trie, mut sink) = (Trie::new(), Collect::default());
         let user_trap = code(0, f(0x100), 0x100, End::Syscall { ret: 0x102 });
         b.push(&user_trap, &mut trie, &mut sink);
         // The trap entered the kernel, but the handler was out of view.
-        b.exceptions.push(ExceptionFrame { floor: 1, ret: 0x102, sync: true, handler_seen: false });
+        b.exceptions.push(ExceptionFrame {
+            floor: 1,
+            ret: 0x102,
+            sync: true,
+            handler_seen: false,
+        });
         b.push(&at(1, Item::Resume), &mut trie, &mut sink);
         b.push(&code(2, f(0x100), 0x102, End::Next), &mut trie, &mut sink);
         assert!(b.exceptions.is_empty());
@@ -727,7 +872,6 @@ mod tests {
     fn self_time_and_paths_with_recursion() {
         // r calls r calls leaf.
         let mut b = StackBuilder::new(1);
-        b.set_bottom_known();
         let (mut trie, mut sink) = (Trie::new(), Collect::default());
         for e in [
             code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
@@ -740,8 +884,11 @@ mod tests {
             b.push(&e, &mut trie, &mut sink);
         }
         b.finish(&mut sink);
-        let by_depth: Vec<(u32, u64, usize)> =
-            sink.slices.iter().map(|s| (s.depth, s.self_ns, trie.path(s.node).len())).collect();
+        let by_depth: Vec<(u32, u64, usize)> = sink
+            .slices
+            .iter()
+            .map(|s| (s.depth, s.self_ns, trie.path(s.node).len()))
+            .collect();
         // leaf: 5ns, inner r: 30-5=25... inner r spans 10..40 = 30, minus 5.
         assert_eq!(by_depth, vec![(2, 5, 3), (1, 25, 2), (0, 70, 1)]);
     }

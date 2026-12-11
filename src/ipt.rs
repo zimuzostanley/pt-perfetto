@@ -9,6 +9,10 @@ pub struct BlockDecoder {
     _private: [u8; 0],
 }
 #[repr(C)]
+pub struct PacketDecoder {
+    _private: [u8; 0],
+}
+#[repr(C)]
 pub struct Image {
     _private: [u8; 0],
 }
@@ -99,18 +103,15 @@ pub mod iclass {
     pub const OTHER: u32 = 1;
     pub const CALL: u32 = 2;
     pub const RETURN: u32 = 3;
-    pub const JUMP: u32 = 4;
-    pub const COND_JUMP: u32 = 5;
     pub const FAR_CALL: u32 = 6;
     pub const FAR_RETURN: u32 = 7;
-    pub const FAR_JUMP: u32 = 8;
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Event {
     pub kind: u32,
-    /// bit0 ip_suppressed, bit1 status_update, bit2 has_tsc.
+    /// bit2: has_tsc.
     pub flags: u32,
     pub tsc: u64,
     pub lost_mtc: u32,
@@ -126,11 +127,7 @@ pub mod ev {
     pub const DISABLED: u32 = 1;
     pub const ASYNC_DISABLED: u32 = 2;
     pub const ASYNC_BRANCH: u32 = 3;
-    pub const PAGING: u32 = 4;
-    pub const ASYNC_PAGING: u32 = 5;
     pub const OVERFLOW: u32 = 6;
-    pub const EXEC_MODE: u32 = 7;
-    pub const TSX: u32 = 8;
     pub const STOP: u32 = 9;
 }
 
@@ -138,22 +135,11 @@ impl Event {
     pub fn zeroed() -> Self {
         unsafe { std::mem::zeroed() }
     }
-    pub fn ip_suppressed(&self) -> bool {
-        self.flags & 1 != 0
-    }
     pub fn has_tsc(&self) -> bool {
         self.flags & 4 != 0
     }
-    /// enabled: (ip, resumed)
-    pub fn enabled(&self) -> (u64, bool) {
-        (self.variant[0], self.variant[1] & 1 != 0)
-    }
     /// async_branch: (from, to)
     pub fn async_branch(&self) -> (u64, u64) {
-        (self.variant[0], self.variant[1])
-    }
-    /// async_disabled: (at, ip)
-    pub fn async_disabled(&self) -> (u64, u64) {
         (self.variant[0], self.variant[1])
     }
 }
@@ -164,13 +150,7 @@ pub const PTS_EOS: c_int = 1 << 2;
 
 /// Error codes (`enum pt_error_code`), negated in return values.
 pub mod err {
-    pub const NOSYNC: i32 = 4;
-    pub const BAD_OPC: i32 = 5;
     pub const EOS: i32 = 7;
-    pub const BAD_QUERY: i32 = 8;
-    pub const NOMAP: i32 = 13;
-    pub const BAD_IMAGE: i32 = 14;
-    pub const BAD_PACKET: i32 = 17;
 }
 
 #[repr(C)]
@@ -180,9 +160,6 @@ pub struct Asid {
     pub vmcs: u64,
 }
 
-pub type ReadMemoryCallback =
-    unsafe extern "C" fn(buf: *mut u8, size: usize, asid: *const Asid, ip: u64, ctx: *mut c_void) -> c_int;
-
 extern "C" {
     pub fn pt_errstr(code: c_int) -> *const c_char;
     pub fn pt_cpu_errata(errata: *mut [u32; 16], cpu: *const Cpu) -> c_int;
@@ -190,18 +167,31 @@ extern "C" {
     pub fn pt_blk_alloc_decoder(config: *const Config) -> *mut BlockDecoder;
     pub fn pt_blk_free_decoder(d: *mut BlockDecoder);
     pub fn pt_blk_sync_forward(d: *mut BlockDecoder) -> c_int;
-    pub fn pt_blk_sync_set(d: *mut BlockDecoder, offset: u64) -> c_int;
     pub fn pt_blk_get_offset(d: *const BlockDecoder, offset: *mut u64) -> c_int;
     pub fn pt_blk_get_sync_offset(d: *const BlockDecoder, offset: *mut u64) -> c_int;
     pub fn pt_blk_set_image(d: *mut BlockDecoder, image: *mut Image) -> c_int;
-    pub fn pt_blk_time(d: *mut BlockDecoder, tsc: *mut u64, lost_mtc: *mut u32, lost_cyc: *mut u32) -> c_int;
+    pub fn pt_blk_time(
+        d: *mut BlockDecoder,
+        tsc: *mut u64,
+        lost_mtc: *mut u32,
+        lost_cyc: *mut u32,
+    ) -> c_int;
     pub fn pt_blk_next(d: *mut BlockDecoder, block: *mut Block, size: usize) -> c_int;
     pub fn pt_blk_event(d: *mut BlockDecoder, event: *mut Event, size: usize) -> c_int;
 
+    pub fn pt_pkt_alloc_decoder(config: *const Config) -> *mut PacketDecoder;
+    pub fn pt_pkt_free_decoder(d: *mut PacketDecoder);
+    pub fn pt_pkt_sync_set(d: *mut PacketDecoder, offset: u64) -> c_int;
+    pub fn pt_pkt_next(d: *mut PacketDecoder, packet: *mut Packet, size: usize) -> c_int;
+
     pub fn pt_image_alloc(name: *const c_char) -> *mut Image;
     pub fn pt_image_free(image: *mut Image);
-    pub fn pt_image_add_cached(image: *mut Image, iscache: *mut SectionCache, isid: c_int, asid: *const Asid) -> c_int;
-    pub fn pt_image_set_callback(image: *mut Image, cb: Option<ReadMemoryCallback>, ctx: *mut c_void) -> c_int;
+    pub fn pt_image_add_cached(
+        image: *mut Image,
+        iscache: *mut SectionCache,
+        isid: c_int,
+        asid: *const Asid,
+    ) -> c_int;
 
     pub fn pt_iscache_alloc(name: *const c_char) -> *mut SectionCache;
     pub fn pt_iscache_free(iscache: *mut SectionCache);
@@ -214,9 +204,57 @@ extern "C" {
     ) -> c_int;
 }
 
+/// `struct pt_packet`, with only the ip payload (fup/tip) interpreted.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Packet {
+    pub kind: u32,
+    pub size: u8,
+    /// pt_packet_ip: `enum pt_ip_compression` then the payload ip.
+    pub ipc: u32,
+    pub ip: u64,
+}
+
+const PPT_PSBEND: u32 = 4;
+const PPT_FUP: u32 = 5;
+
+/// The ip in the PSB+ at the start of `trace` (where execution continues),
+/// or None if tracing was off or there is no PSB+ there.
+pub fn psb_ip(trace: &[u8]) -> Option<u64> {
+    let config = Config::new(trace);
+    let dec = unsafe { pt_pkt_alloc_decoder(&config) };
+    if dec.is_null() {
+        return None;
+    }
+    let mut ip = None;
+    if unsafe { pt_pkt_sync_set(dec, 0) } >= 0 {
+        let mut p = Packet::default();
+        // A PSB+ is a few dozen bytes; stop early on garbage.
+        for _ in 0..32 {
+            if unsafe { pt_pkt_next(dec, &mut p, std::mem::size_of::<Packet>()) } < 0
+                || p.kind == PPT_PSBEND
+            {
+                break;
+            }
+            if p.kind == PPT_FUP {
+                // The last ip is reset at a PSB, so only the payload counts.
+                ip = match p.ipc {
+                    0 => None,
+                    3 => Some(((p.ip << 16) as i64 >> 16) as u64), // sext_48
+                    _ => Some(p.ip),
+                };
+            }
+        }
+    }
+    unsafe { pt_pkt_free_decoder(dec) };
+    ip
+}
+
 /// Human-readable libipt error for a (negative or positive) error code.
 pub fn errstr(code: i32) -> String {
-    unsafe { CStr::from_ptr(pt_errstr(code.abs())) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(pt_errstr(code.abs())) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// CPU and timing parameters for the decoder, from perf.data.
@@ -251,7 +289,12 @@ fn status(code: c_int) -> Status {
 impl<'a> Decoder<'a> {
     pub fn new(trace: &'a [u8], p: &Params) -> Option<Decoder<'a>> {
         let mut config = Config::new(trace);
-        config.cpu = Cpu { vendor: 1, family: p.family, model: p.model, stepping: p.stepping };
+        config.cpu = Cpu {
+            vendor: 1,
+            family: p.family,
+            model: p.model,
+            stepping: p.stepping,
+        };
         unsafe { pt_cpu_errata(&mut config.errata, &config.cpu) };
         config.cpuid_0x15_eax = p.tsc_ctc_ratio_d;
         config.cpuid_0x15_ebx = p.tsc_ctc_ratio_n;
@@ -260,7 +303,10 @@ impl<'a> Decoder<'a> {
         config.flags[0] = BLOCK_END_ON_CALL | BLOCK_END_ON_JUMP;
         // libipt copies the config; the trace buffer must outlive the decoder.
         let raw = unsafe { pt_blk_alloc_decoder(&config) };
-        (!raw.is_null()).then_some(Decoder { raw, _trace: std::marker::PhantomData })
+        (!raw.is_null()).then_some(Decoder {
+            raw,
+            _trace: std::marker::PhantomData,
+        })
     }
 
     pub fn set_image(&mut self, image: &mut ImageHandle) {
@@ -318,18 +364,28 @@ pub struct ImageHandle {
 
 impl ImageCache {
     pub fn new() -> ImageCache {
-        ImageCache { iscache: unsafe { pt_iscache_alloc(std::ptr::null()) } }
+        ImageCache {
+            iscache: unsafe { pt_iscache_alloc(std::ptr::null()) },
+        }
     }
 
     /// Adds a file-backed section; returns its id for `ImageHandle::add`.
-    pub fn add_file(&mut self, path: &std::path::Path, offset: u64, size: u64, vaddr: u64) -> Option<c_int> {
+    pub fn add_file(
+        &mut self,
+        path: &std::path::Path,
+        offset: u64,
+        size: u64,
+        vaddr: u64,
+    ) -> Option<c_int> {
         let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
         let isid = unsafe { pt_iscache_add_file(self.iscache, c.as_ptr(), offset, size, vaddr) };
         (isid > 0).then_some(isid)
     }
 
     pub fn new_image(&self) -> ImageHandle {
-        ImageHandle { raw: unsafe { pt_image_alloc(std::ptr::null()) } }
+        ImageHandle {
+            raw: unsafe { pt_image_alloc(std::ptr::null()) },
+        }
     }
 
     pub fn add_to(&self, image: &mut ImageHandle, isid: c_int) -> bool {
@@ -370,5 +426,8 @@ mod layout {
         assert_eq!(size_of::<Event>(), 64);
         assert_eq!(offset_of!(Event, variant), 40);
         assert_eq!(size_of::<Asid>(), 24);
+        assert_eq!(size_of::<Packet>(), 24);
+        assert_eq!(offset_of!(Packet, ipc), 8);
+        assert_eq!(offset_of!(Packet, ip), 16);
     }
 }
