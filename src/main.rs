@@ -29,7 +29,7 @@ usage:
   pt-perfetto record [-o DIR] [--duration SECS] [--aux SIZE] [--tracebox PATH]
                      (-p PID[,PID..] | -t TID[,TID..] | -- COMMAND [ARGS..])
   pt-perfetto decode DIR [-o OUT.pftrace.gz] [--min-dur NS]
-  pt-perfetto verify TRACE.pftrace.gz [--tp trace_processor_shell]
+  pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 
 record   needs root. Writes DIR (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so
 decode   writes OUT (default DIR/trace.pftrace.gz) and a pprof profile next to it (.pb.gz)

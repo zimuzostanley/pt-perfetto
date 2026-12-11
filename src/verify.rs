@@ -57,7 +57,10 @@ pub fn find_trace_processor(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Returns true if all checks pass.
+/// `trace` is a merged trace, or a record directory holding trace.pftrace.gz.
 pub fn verify(trace: &Path, tp: Option<&Path>) -> Result<bool> {
+    let in_dir = trace.join("trace.pftrace.gz");
+    let trace = if trace.is_dir() { in_dir.as_path() } else { trace };
     let Some(tp) = find_trace_processor(tp) else {
         bail!("trace_processor_shell not found (use --tp or $TRACE_PROCESSOR)");
     };
