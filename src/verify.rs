@@ -8,10 +8,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Per thread with PT slices: every slice boundary must lie inside a
-/// Running interval of that thread (from sched_switch), and user code's
-/// outside its syscalls (user code cannot run during a syscall). One CSV row
-/// per thread: tid, name, boundaries, in Running, user boundaries, user
-/// boundaries in a syscall, has scheduler data.
+/// Running interval of that thread (from sched_switch; kernel code also up to
+/// SWITCH_OUT_NS after one: the sched_switch event is written before the old
+/// task has switched itself out), and user code's
+/// outside its syscalls (user code cannot run during a syscall), if the
+/// system trace has them (except the syscalls in which tracing started or
+/// stopped). One CSV row per thread: tid, name, boundaries, in
+/// Running, user boundaries, user boundaries in a syscall, has scheduler data,
+/// has syscalls.
+/// How long the kernel goes on running a task after its sched_switch event
+/// (measured: under 5us).
+const SWITCH_OUT_NS: u64 = 10_000;
+
 fn query() -> String {
     format!(
         r#"
@@ -31,23 +39,41 @@ SELECT row_number() OVER () AS id, ts, 1 AS dur, utid, user FROM (
 CREATE PERFETTO TABLE _running AS
 SELECT id, ts, dur, utid FROM thread_state WHERE state = 'Running' AND dur > 0;
 
+CREATE PERFETTO TABLE _running_kernel AS
+SELECT id, ts, dur + {SWITCH_OUT_NS} AS dur, utid FROM _running;
+
 CREATE PERFETTO TABLE _syscalls AS
 SELECT s.id, s.ts + 1 AS ts, s.dur - 2 AS dur, t.utid
 FROM slice s JOIN thread_track t ON s.track_id = t.id
 WHERE s.name GLOB 'sys_*' AND s.dur > 2;
 
+CREATE PERFETTO TABLE _user_points AS SELECT * FROM _pt_points WHERE user;
+CREATE PERFETTO TABLE _kernel_points AS SELECT * FROM _pt_points WHERE NOT user;
+
 CREATE PERFETTO TABLE _in_running AS
-SELECT DISTINCT id_0 AS id FROM _interval_intersect!((_pt_points, _running), (utid));
+SELECT DISTINCT id_0 AS id FROM _interval_intersect!((_user_points, _running), (utid))
+UNION
+SELECT DISTINCT id_0 AS id FROM _interval_intersect!((_kernel_points, _running_kernel), (utid));
+
+-- Syscalls the thread was in when its tracing started or stopped hold that
+-- start or stop, not function boundaries.
+CREATE PERFETTO TABLE _edges AS
+SELECT utid, min(ts) AS first, max(ts) AS last FROM _pt_points GROUP BY utid;
+
+CREATE PERFETTO TABLE _traced_syscalls AS
+SELECT s.* FROM _syscalls s JOIN _edges e USING (utid)
+WHERE s.ts > e.first AND s.ts + s.dur < e.last;
 
 CREATE PERFETTO TABLE _in_syscall AS
-SELECT DISTINCT id_0 AS id FROM _interval_intersect!((_pt_points, _syscalls), (utid));
+SELECT DISTINCT id_0 AS id FROM _interval_intersect!((_user_points, _traced_syscalls), (utid));
 
 SELECT t.tid, replace(coalesce(t.name, ''), ',', ' ') AS name,
   count(*) AS points,
   sum(p.id IN (SELECT id FROM _in_running)) AS running,
   sum(p.user) AS user_points,
-  sum(p.user AND p.id IN (SELECT id FROM _in_syscall)) AS in_syscall,
-  p.utid IN (SELECT utid FROM thread_state) AS has_sched
+  sum(p.id IN (SELECT id FROM _in_syscall)) AS in_syscall,
+  p.utid IN (SELECT utid FROM thread_state) AS has_sched,
+  EXISTS (SELECT 1 FROM _syscalls) AS has_syscalls
 FROM _pt_points p JOIN thread t USING (utid)
 GROUP BY p.utid ORDER BY points DESC;
 "#
@@ -130,12 +156,19 @@ pub fn verify(trace: &Path, tp: Option<&Path>) -> Result<bool> {
         total(|t| t.user_points),
         total(|t| t.in_syscall),
     );
+    let syscalls = if checked.iter().any(|t| t.has_syscalls) {
+        format!(
+            "{in_syscall}/{user_points} user ones inside a syscall ({:.3}%)",
+            pct(in_syscall, user_points)
+        )
+    } else {
+        "syscalls not recorded (not checked)".to_string()
+    };
     println!(
-        "{} {} threads: {running}/{points} slice boundaries inside Running ({:.3}%), {in_syscall}/{user_points} user ones inside a syscall ({:.3}%)",
+        "{} {} threads: {running}/{points} slice boundaries inside Running ({:.3}%), {syscalls}",
         if ok { "ok  " } else { "FAIL" },
         checked.len(),
         pct(running, points),
-        pct(in_syscall, user_points)
     );
     if !unchecked.is_empty() {
         let names: Vec<String> = unchecked
@@ -155,13 +188,15 @@ struct Thread {
     user_points: u64,
     in_syscall: u64,
     has_sched: bool,
+    has_syscalls: bool,
 }
 
 impl Thread {
     /// One CSV row of the query (the header and other lines do not parse).
     fn parse(line: &str) -> Option<Thread> {
         let f: Vec<&str> = line.split(',').map(|v| v.trim_matches('"')).collect();
-        let [tid, name, points, running, user_points, in_syscall, has_sched] = f[..] else {
+        let [tid, name, points, running, user_points, in_syscall, has_sched, has_syscalls] = f[..]
+        else {
             return None;
         };
         Some(Thread {
@@ -172,6 +207,7 @@ impl Thread {
             user_points: user_points.parse().ok()?,
             in_syscall: in_syscall.parse().ok()?,
             has_sched: has_sched == "1",
+            has_syscalls: has_syscalls == "1",
         })
     }
 }

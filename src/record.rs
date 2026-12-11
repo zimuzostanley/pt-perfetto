@@ -39,7 +39,7 @@ impl Scope {
         }
     }
 
-    fn traces_kernel(self) -> bool {
+    pub fn traces_kernel(self) -> bool {
         self != Scope::User
     }
 
@@ -59,6 +59,8 @@ pub struct Options {
     pub scope: Scope,
     /// Per-cpu tracing of every task (perf -a).
     pub system_wide: bool,
+    /// Syscalls in the system trace. Kernel tracing shows them itself.
+    pub syscalls: bool,
     pub duration: Option<f64>,
     /// AUX buffer per cpu, in perf's size syntax (e.g. "64M").
     pub aux_size: String,
@@ -83,7 +85,7 @@ pub fn record(opts: &Options) -> Result<()> {
     let mut clock = sample_clock();
     dump_vdso(&dir.join("vdso.so"))?;
     let tracebox = match find_tracebox(opts.tracebox.as_deref()) {
-        Some(path) => Some(start_tracebox(&path, dir)?),
+        Some(path) => Some(start_tracebox(&path, dir, opts.syscalls)?),
         None => {
             eprintln!(
                 "warning: tracebox not found (use --tracebox); recording without a system trace"
@@ -370,9 +372,10 @@ fn find_tracebox(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Perfetto config, streamed to disk every second so long recordings keep
-/// their scheduling data: scheduling, wakeups, syscalls, irqs, cpu frequency/idle,
-/// memory counters (rss_stat, per-process and system memory, PSI, thermal).
-fn perfetto_config() -> String {
+/// their scheduling data: scheduling, wakeups, syscalls (optional), irqs, cpu
+/// frequency/idle, memory counters (rss_stat, per-process and system memory,
+/// PSI, thermal).
+fn perfetto_config(syscalls: bool) -> String {
     let events = [
         "sched/sched_switch",
         "sched/sched_waking",
@@ -393,10 +396,13 @@ fn perfetto_config() -> String {
         "power/suspend_resume",
         "kmem/rss_stat",
     ];
-    let events = events.iter().fold(String::new(), |mut s, e| {
-        let _ = writeln!(s, "      ftrace_events: \"{e}\"");
-        s
-    });
+    let events = events
+        .iter()
+        .filter(|e| syscalls || !e.starts_with("raw_syscalls/"))
+        .fold(String::new(), |mut s, e| {
+            let _ = writeln!(s, "      ftrace_events: \"{e}\"");
+            s
+        });
     format!(
         r#"write_into_file: true
 file_write_period_ms: 1000
@@ -440,9 +446,9 @@ data_sources {{
     )
 }
 
-fn start_tracebox(tracebox: &Path, dir: &Path) -> Result<Child> {
+fn start_tracebox(tracebox: &Path, dir: &Path, syscalls: bool) -> Result<Child> {
     let cfg = dir.join("perfetto.cfg");
-    fs::write(&cfg, perfetto_config())?;
+    fs::write(&cfg, perfetto_config(syscalls))?;
     let log = fs::File::create(dir.join("tracebox.log"))?;
     let child = Command::new(tracebox)
         .arg("--txt")
@@ -577,5 +583,18 @@ fn give_to_invoking_user(dir: &Path) {
         if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
             unsafe { libc::lchown(c.as_ptr(), uid, gid) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syscalls_are_optional() {
+        assert!(perfetto_config(true).contains("raw_syscalls/sys_enter"));
+        let without = perfetto_config(false);
+        assert!(!without.contains("raw_syscalls"));
+        assert!(without.contains("sched/sched_switch"));
     }
 }

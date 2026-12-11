@@ -26,20 +26,23 @@ const USAGE: &str = "\
 pt-perfetto: Intel PT function-call slices merged into a Perfetto trace
 
 usage:
-  pt-perfetto record [-o DIR] [--scope user|kernel|both] [--duration SECS] [--aux SIZE]
-                     [--tracebox PATH] (-p PID[,PID..] | -t TID[,TID..] | [-a] [-- COMMAND [ARGS..]])
+  pt-perfetto record [-o DIR] [--scope user|kernel|both] [--syscalls on|off] [--duration SECS]
+                     [--aux SIZE] [--tracebox PATH]
+                     (-p PID[,PID..] | -t TID[,TID..] | [-a] [-- COMMAND [ARGS..]])
   pt-perfetto decode DIR [-o OUT.pftrace[.gz]] [--min-dur DUR] [-j THREADS]
   pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 
 record   traces user code (default), kernel code or both, of the given tasks or, with -a,
          of every task (while COMMAND runs, else until Ctrl-C or --duration). Needs root
          or kernel.perf_event_paranoid <= 0; kernel tracing needs root. Writes DIR
-         (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so
+         (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so. The system
+         trace records syscalls unless kernel code is traced (which shows them);
+         --syscalls overrides that.
 decode   writes OUT (default DIR/trace.pftrace.gz; gzipped if it ends in .gz) and a
          pprof profile OUT.pb.gz with exact call counts and self time. --min-dur
          drops shorter slices from the trace, not the profile (default 1us; 0 keeps
          all). -j sets decoder threads (default: all cpus).
-verify   checks PT slices against sched_switch and syscalls.
+verify   checks PT slices against sched_switch and (if recorded) syscalls.
 
 exit codes: 0 ok, 1 error, 2 usage, 3 output written but suspicious (see report)";
 
@@ -105,7 +108,7 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
     let mut a = Args::new(args);
     let mut out = PathBuf::from("pt-trace");
     let (mut target, mut duration, mut aux, mut tracebox) = (None, None, "64M".to_string(), None);
-    let (mut scope, mut system_wide) = (record::Scope::User, false);
+    let (mut scope, mut system_wide, mut syscalls) = (record::Scope::User, false, None);
     while let Some(arg) = a.next() {
         match arg {
             "-o" => out = a.value(arg)?.into(),
@@ -121,6 +124,13 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
                         "usage: --scope: want user, kernel or both, got {v}"
                     ))
                 })?;
+            }
+            "--syscalls" => {
+                syscalls = Some(match a.value(arg)? {
+                    "on" => true,
+                    "off" => false,
+                    v => bail!("usage: --syscalls: want on or off, got {v}"),
+                })
             }
             "-a" => system_wide = true,
             "--" => target = Some(record::Target::Command(a.remaining())),
@@ -144,6 +154,7 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
         tracebox,
         scope,
         system_wide,
+        syscalls: syscalls.unwrap_or(!scope.traces_kernel()),
     })
 }
 

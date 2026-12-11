@@ -9,8 +9,8 @@ opportunities (first target: `trace_processor_shell`).
 ## Commands
 
 ```
-pt-perfetto record [-o DIR] [--scope user|kernel|both] [--duration SECS] [--aux SIZE]
-                   [--tracebox PATH] (-p PID[,PID..] | -t TID[,TID..] | [-a] [-- CMD...])
+pt-perfetto record [-o DIR] [--scope user|kernel|both] [--syscalls on|off] [--duration SECS]
+                   [--aux SIZE] [--tracebox PATH] (-p PID[,PID..] | -t TID[,TID..] | [-a] [-- CMD...])
 pt-perfetto decode DIR [-o OUT.pftrace[.gz]] [--min-dur DUR] [-j THREADS]
 pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 ```
@@ -20,7 +20,7 @@ pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 | file             | content                                                              |
 |------------------|----------------------------------------------------------------------|
 | `pt.data`        | `perf record --buildid-mmap -e intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/{u,k,}`, per-cpu AUX buffers; with kernel tracing a directory that also holds `kcore_dir/` (the kernel's code and kallsyms) |
-| `system.pftrace` | Perfetto: sched switch/waking, thread state, syscalls, irq, cpufreq, idle, rss_stat, process memory; streamed to disk every second |
+| `system.pftrace` | Perfetto: sched switch/waking, thread state, syscalls (by default only without kernel tracing, which shows them; `--syscalls on|off`), irq, cpufreq, idle, rss_stat, process memory; streamed to disk every second |
 | `clock.txt`      | (tsc, boottime_ns) pairs sampled before and after recording         |
 | `vdso.so`        | this kernel's vdso image                                             |
 | `meta.txt`, `perfetto.cfg`, `tracebox.log` | the command line, scope and system-wide flag; the Perfetto config, tracebox's log |
@@ -37,7 +37,8 @@ instruction. If anything fails before that, the command never runs.
 call counts and self/total time, from the unfiltered stream). `--min-dur`
 (default 1us) drops shorter slices from the trace only.
 `verify` checks, per thread, that slice boundaries lie inside that thread's
-Running intervals and that user code's lie outside its syscalls. Compare two runs with
+Running intervals and that user code's lie outside its syscalls (when
+recorded). Compare two runs with
 `pprof -diff_base before.pb.gz after.pb.gz`.
 
 ## Pipeline

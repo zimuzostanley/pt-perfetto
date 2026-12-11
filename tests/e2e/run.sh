@@ -22,6 +22,12 @@ fi
 if [ -d "$out/rec/pt.data/kcore_dir" ]; then
   "$tp" -q "$here/check-kernel.sql" "$out/rec/trace.pftrace.gz" 2>>"$out/tp.log" | tail -n +2 >>"$out/check.txt"
 fi
+# With a system trace: slices against the sched and syscall record.
+if [ -f "$out/rec/system.pftrace" ] && ! "$pt" verify "$out/rec" --tp "$(command -v "$tp")" >"$out/verify.txt" 2>&1; then
+  cat "$out/verify.txt"
+  echo "FAIL: verify ($out)"
+  exit 1
+fi
 # The queries print a header line, then one line per problem.
 if [ "$(wc -l <"$out/check.txt")" -gt 1 ]; then
   cat "$out/decode.log" "$out/check.txt"
