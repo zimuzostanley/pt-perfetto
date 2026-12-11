@@ -127,6 +127,8 @@ pub mod ev {
     pub const DISABLED: u32 = 1;
     pub const ASYNC_DISABLED: u32 = 2;
     pub const ASYNC_BRANCH: u32 = 3;
+    pub const PAGING: u32 = 4;
+    pub const ASYNC_PAGING: u32 = 5;
     pub const OVERFLOW: u32 = 6;
     pub const STOP: u32 = 9;
 }
@@ -137,6 +139,10 @@ impl Event {
     }
     pub fn has_tsc(&self) -> bool {
         self.flags & 4 != 0
+    }
+    /// paging, async_paging: the new CR3.
+    pub fn cr3(&self) -> u64 {
+        self.variant[0]
     }
     /// async_branch: (from, to)
     pub fn async_branch(&self) -> (u64, u64) {
@@ -204,29 +210,36 @@ extern "C" {
     ) -> c_int;
 }
 
-/// `struct pt_packet`, with only the ip payload (fup/tip) interpreted.
+/// `struct pt_packet`: type, size, then a union payload.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Packet {
     pub kind: u32,
     pub size: u8,
-    /// pt_packet_ip: `enum pt_ip_compression` then the payload ip.
-    pub ipc: u32,
-    pub ip: u64,
+    /// fup/tip: `enum pt_ip_compression`, then the ip. tsc: the tsc.
+    payload: [u64; 2],
 }
 
 const PPT_PSBEND: u32 = 4;
 const PPT_FUP: u32 = 5;
+const PPT_TSC: u32 = 15;
 
-/// The ip in the PSB+ at the start of `trace` (where execution continues),
-/// or None if tracing was off or there is no PSB+ there.
-pub fn psb_ip(trace: &[u8]) -> Option<u64> {
+/// What the PSB+ at the start of a unit says.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Psb {
+    /// Where execution continues; None if tracing was off.
+    pub ip: Option<u64>,
+    pub tsc: Option<u64>,
+}
+
+/// Reads the PSB+ at the start of `trace` (none: all fields None).
+pub fn psb(trace: &[u8]) -> Psb {
     let config = Config::new(trace);
     let dec = unsafe { pt_pkt_alloc_decoder(&config) };
     if dec.is_null() {
-        return None;
+        return Psb::default();
     }
-    let mut ip = None;
+    let mut psb = Psb::default();
     if unsafe { pt_pkt_sync_set(dec, 0) } >= 0 {
         let mut p = Packet::default();
         // A PSB+ is a few dozen bytes; stop early on garbage.
@@ -236,18 +249,23 @@ pub fn psb_ip(trace: &[u8]) -> Option<u64> {
             {
                 break;
             }
-            if p.kind == PPT_FUP {
+            let [first, second] = p.payload;
+            match p.kind {
                 // The last ip is reset at a PSB, so only the payload counts.
-                ip = match p.ipc {
-                    0 => None,
-                    3 => Some(((p.ip << 16) as i64 >> 16) as u64), // sext_48
-                    _ => Some(p.ip),
-                };
+                PPT_FUP => {
+                    psb.ip = match first as u32 {
+                        0 => None,
+                        3 => Some(((second << 16) as i64 >> 16) as u64), // sext_48
+                        _ => Some(second),
+                    }
+                }
+                PPT_TSC => psb.tsc = Some(first),
+                _ => {}
             }
         }
     }
     unsafe { pt_pkt_free_decoder(dec) };
-    ip
+    psb
 }
 
 /// Human-readable libipt error for a (negative or positive) error code.
@@ -427,7 +445,6 @@ mod layout {
         assert_eq!(offset_of!(Event, variant), 40);
         assert_eq!(size_of::<Asid>(), 24);
         assert_eq!(size_of::<Packet>(), 24);
-        assert_eq!(offset_of!(Packet, ipc), 8);
-        assert_eq!(offset_of!(Packet, ip), 16);
+        assert_eq!(offset_of!(Packet, payload), 8);
     }
 }

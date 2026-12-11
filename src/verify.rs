@@ -3,24 +3,29 @@
 
 use crate::bail;
 use crate::util::{Context, Result};
-use crate::writer::CATEGORY;
+use crate::writer::{KERNEL_CATEGORY, USER_CATEGORY};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Per thread with PT slices: every slice boundary must lie inside a
-/// Running interval of that thread (from sched_switch), and outside its
-/// syscalls (user code cannot run during a syscall). One CSV row per thread:
-/// tid, name, boundaries, in Running, in a syscall, has scheduler data.
+/// Running interval of that thread (from sched_switch), and user code's
+/// outside its syscalls (user code cannot run during a syscall). One CSV row
+/// per thread: tid, name, boundaries, in Running, user boundaries, user
+/// boundaries in a syscall, has scheduler data.
 fn query() -> String {
     format!(
         r#"
 INCLUDE PERFETTO MODULE intervals.intersect;
 
 CREATE PERFETTO TABLE _pt_points AS
-SELECT row_number() OVER () AS id, ts, 1 AS dur, utid FROM (
-  SELECT s.ts AS ts, t.utid FROM slice s JOIN thread_track t ON s.track_id = t.id WHERE s.category = '{CATEGORY}'
+SELECT row_number() OVER () AS id, ts, 1 AS dur, utid, user FROM (
+  SELECT s.ts AS ts, t.utid, s.category = '{USER_CATEGORY}' AS user
+  FROM slice s JOIN thread_track t ON s.track_id = t.id
+  WHERE s.category IN ('{USER_CATEGORY}', '{KERNEL_CATEGORY}')
   UNION ALL
-  SELECT s.ts + max(s.dur, 1) - 1, t.utid FROM slice s JOIN thread_track t ON s.track_id = t.id WHERE s.category = '{CATEGORY}'
+  SELECT s.ts + max(s.dur, 1) - 1, t.utid, s.category = '{USER_CATEGORY}'
+  FROM slice s JOIN thread_track t ON s.track_id = t.id
+  WHERE s.category IN ('{USER_CATEGORY}', '{KERNEL_CATEGORY}')
 );
 
 CREATE PERFETTO TABLE _running AS
@@ -40,7 +45,8 @@ SELECT DISTINCT id_0 AS id FROM _interval_intersect!((_pt_points, _syscalls), (u
 SELECT t.tid, replace(coalesce(t.name, ''), ',', ' ') AS name,
   count(*) AS points,
   sum(p.id IN (SELECT id FROM _in_running)) AS running,
-  sum(p.id IN (SELECT id FROM _in_syscall)) AS in_syscall,
+  sum(p.user) AS user_points,
+  sum(p.user AND p.id IN (SELECT id FROM _in_syscall)) AS in_syscall,
   p.utid IN (SELECT utid FROM thread_state) AS has_sched
 FROM _pt_points p JOIN thread t USING (utid)
 GROUP BY p.utid ORDER BY points DESC;
@@ -108,27 +114,28 @@ pub fn verify(trace: &Path, tp: Option<&Path>) -> Result<bool> {
     let pct = |n: u64, of: u64| 100.0 * n as f64 / of.max(1) as f64;
     for t in &checked {
         let sched_ok = pct(t.running, t.points) >= 99.5;
-        let sys_ok = pct(t.in_syscall, t.points) <= 0.5;
+        let sys_ok = pct(t.in_syscall, t.user_points) <= 0.5;
         ok &= sched_ok && sys_ok;
         if !(sched_ok && sys_ok) {
             println!(
-                "FAIL tid {} ({}): {:.3}% of {} slice boundaries inside Running (need >= 99.5%), {:.3}% inside a syscall (need <= 0.5%)",
-                t.tid, t.name, pct(t.running, t.points), t.points, pct(t.in_syscall, t.points)
+                "FAIL tid {} ({}): {:.3}% of {} slice boundaries inside Running (need >= 99.5%), {:.3}% of {} user ones inside a syscall (need <= 0.5%)",
+                t.tid, t.name, pct(t.running, t.points), t.points, pct(t.in_syscall, t.user_points), t.user_points
             );
         }
     }
     let total = |f: fn(&Thread) -> u64| checked.iter().map(|t| f(t)).sum::<u64>();
-    let (points, running, in_syscall) = (
+    let (points, running, user_points, in_syscall) = (
         total(|t| t.points),
         total(|t| t.running),
+        total(|t| t.user_points),
         total(|t| t.in_syscall),
     );
     println!(
-        "{} {} threads: {running}/{points} slice boundaries inside Running ({:.3}%), {in_syscall} inside a syscall ({:.3}%)",
+        "{} {} threads: {running}/{points} slice boundaries inside Running ({:.3}%), {in_syscall}/{user_points} user ones inside a syscall ({:.3}%)",
         if ok { "ok  " } else { "FAIL" },
         checked.len(),
         pct(running, points),
-        pct(in_syscall, points)
+        pct(in_syscall, user_points)
     );
     if !unchecked.is_empty() {
         let names: Vec<String> = unchecked
@@ -145,6 +152,7 @@ struct Thread {
     name: String,
     points: u64,
     running: u64,
+    user_points: u64,
     in_syscall: u64,
     has_sched: bool,
 }
@@ -153,7 +161,7 @@ impl Thread {
     /// One CSV row of the query (the header and other lines do not parse).
     fn parse(line: &str) -> Option<Thread> {
         let f: Vec<&str> = line.split(',').map(|v| v.trim_matches('"')).collect();
-        let [tid, name, points, running, in_syscall, has_sched] = f[..] else {
+        let [tid, name, points, running, user_points, in_syscall, has_sched] = f[..] else {
             return None;
         };
         Some(Thread {
@@ -161,6 +169,7 @@ impl Thread {
             name: name.to_string(),
             points: points.parse().ok()?,
             running: running.parse().ok()?,
+            user_points: user_points.parse().ok()?,
             in_syscall: in_syscall.parse().ok()?,
             has_sched: has_sched == "1",
         })

@@ -3,7 +3,7 @@
 //!
 //! Pure logic, no I/O and no symbols: everything is keyed by `FuncKey`.
 
-use crate::addrspace::FuncKey;
+use crate::addrspace::{is_kernel, FuncKey};
 use crate::util::FastMap;
 
 /// How a run of code inside one function ended.
@@ -45,6 +45,9 @@ pub enum Item {
     Code(Code),
     /// Tracing restarted without losing data (after syscall, interrupt, switch).
     Resume,
+    /// The task was switched back in inside traced kernel code: it goes on
+    /// where it was switched out, with no break in tracing.
+    SwitchedIn,
     /// Tracing stopped cleanly.
     Pause,
     Lost(Loss),
@@ -142,6 +145,7 @@ struct Frame {
     /// Entered asynchronously (signal handler, or its return trampoline):
     /// no call was seen, so its return goes to an unknown place.
     async_entry: bool,
+    kernel: bool,
 }
 
 /// Kernel entry (syscall, interrupt, exception). Returns never pop below `floor`.
@@ -166,7 +170,8 @@ pub struct Stats {
     pub resumed_deeper: u64,
     pub resumed_elsewhere: u64,
     pub out_of_view_traps: u64,
-    pub iret_mismatch: u64,
+    /// Tasks switched back in inside the kernel.
+    pub kernel_switches: u64,
     pub losses: u64,
     /// Returns into callers whose frames were lost in a data loss.
     pub ret_into_lost: u64,
@@ -188,7 +193,7 @@ impl Stats {
         self.resumed_deeper += o.resumed_deeper;
         self.resumed_elsewhere += o.resumed_elsewhere;
         self.out_of_view_traps += o.out_of_view_traps;
-        self.iret_mismatch += o.iret_mismatch;
+        self.kernel_switches += o.kernel_switches;
         self.losses += o.losses;
         self.ret_into_lost += o.ret_into_lost;
         self.async_returns += o.async_returns;
@@ -210,13 +215,34 @@ pub struct StackBuilder {
     /// missing callers (we saw neither their calls nor returns).
     loss_depth: Option<usize>,
     last_ts: u64,
+    /// Time of the last code element (before any pause).
+    last_code_ts: u64,
+    /// Times of this task's execs not yet reached, latest first.
+    execs: Vec<u64>,
+    /// An exec happened: the old program's frames end when user code runs.
+    exec_pending: bool,
+    kernel: Kernel,
     pub stats: Stats,
 }
 
+/// What the stack builder knows about the traced kernel.
+#[derive(Debug, Clone, Default)]
+pub struct Kernel {
+    /// `__schedule`: tasks switch out and back in below it.
+    pub schedule: Option<FuncKey>,
+    /// The entry assembly (`.entry.text`). Its labels (e.g. the shared
+    /// return-to-user paths) are jumped between, not called: all one frame.
+    pub entry_text: std::ops::Range<u64>,
+}
+
 impl StackBuilder {
-    pub fn new(tid: i32) -> StackBuilder {
+    pub fn new(tid: i32, kernel: Kernel) -> StackBuilder {
         StackBuilder {
             tid,
+            last_code_ts: 0,
+            execs: vec![],
+            exec_pending: false,
+            kernel,
             frames: vec![],
             exceptions: vec![],
             pending: End::Next,
@@ -228,14 +254,28 @@ impl StackBuilder {
         }
     }
 
+    /// Sets the times (ns, as element times) at which the task execs.
+    pub fn with_execs(mut self, mut execs: Vec<u64>) -> Self {
+        execs.sort_unstable_by(|a, b| b.cmp(a));
+        self.execs = execs;
+        self
+    }
+
     pub fn push(&mut self, e: &Element, trie: &mut Trie, sink: &mut dyn Sink) {
         if e.ts < self.last_ts {
             self.stats.backward_ts += 1;
         }
         let ts = e.ts.max(self.last_ts);
+        while self.execs.last().is_some_and(|&t| t <= ts) {
+            self.execs.pop();
+            self.exec_pending = true;
+        }
         match e.item {
-            Item::Code(c) => self.code(&c, ts, trie, sink),
-            Item::Resume => self.resumed = true,
+            Item::Code(c) => {
+                self.code(&c, ts, trie, sink);
+                self.last_code_ts = ts;
+            }
+            Item::Resume | Item::SwitchedIn => self.resumed = true,
             Item::Pause => {}
             Item::Lost(loss) => {
                 // The frames below the gap are most likely still there: keep
@@ -267,16 +307,48 @@ impl StackBuilder {
     }
 
     fn code(&mut self, c: &Code, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
-        let pending = std::mem::replace(&mut self.pending, c.end);
+        if self.exec_pending && !c.kernel {
+            // The first user code since an exec is the new program's: the
+            // old program's stack (and the exec syscall) is gone.
+            self.exec_pending = false;
+            self.close_from(0, self.last_ts, sink);
+            self.exceptions.clear();
+            self.pending = End::Next;
+            self.resumed = false;
+            self.loss_depth = None;
+            self.orphans = None;
+        }
+        let mut pending = std::mem::replace(&mut self.pending, c.end);
+        if !c.kernel && self.frames.last().is_some_and(|f| f.kernel) && self.floor() > 0 {
+            // Kernel code only reaches user code by returning to user mode,
+            // even where the block did not end in a classified `sysret`/`iret`.
+            pending = End::Iret;
+        }
         if std::mem::take(&mut self.resumed) {
+            if pending == End::Iret {
+                // Left the kernel, then tracing paused (kernel-only tracing).
+                self.leave_kernel(!c.kernel, self.last_ts, sink);
+                pending = End::Next;
+            }
             self.resume(c, pending, ts, trie, sink);
         } else {
             match pending {
                 End::Next => self.continue_or_jump(c, ts, trie, sink),
+                // A call into the middle of the calling function is no call:
+                // e.g. the kernel stuffing the return stack buffer
+                // (FILL_RETURN_BUFFER), or `call 1f; 1: pop` to read the ip.
+                End::Call { .. } if self.within_top(c) => self.continue_or_jump(c, ts, trie, sink),
                 End::Call { ret } => self.push_frame(c, ret, ts, trie, sink),
                 End::Ret => self.ret(c, ts, trie, sink),
                 End::Syscall { ret } => self.enter_kernel(c, ret, true, ts, trie, sink),
-                End::Interrupt { ret } => self.enter_kernel(c, ret, false, ts, trie, sink),
+                End::Interrupt { ret } => {
+                    if self.exceptions.last().is_some_and(|ex| ex.ret == ret) {
+                        // Interrupted at the `iret`: it completed, and the
+                        // interrupt came before the next instruction.
+                        self.leave_kernel(!is_kernel(ret), ts, sink);
+                    }
+                    self.enter_kernel(c, ret, false, ts, trie, sink)
+                }
                 End::Iret => self.iret(c, ts, trie, sink),
             }
         }
@@ -285,6 +357,14 @@ impl StackBuilder {
                 ex.handler_seen = true;
             }
         }
+    }
+
+    /// `c` is inside the top frame's function, not at its start.
+    fn within_top(&self, c: &Code) -> bool {
+        self.frames.last().is_some_and(|top| {
+            c.func
+                .is_some_and(|k| k == top.func && k.bin == c.entry.bin && k.addr != c.entry.addr)
+        })
     }
 
     fn same_func(f: &Frame, c: &Code) -> bool {
@@ -322,6 +402,7 @@ impl StackBuilder {
             child_ns: 0,
             node,
             async_entry,
+            kernel: c.kernel,
         });
         sink.begin(self.tid, func, ts);
     }
@@ -337,7 +418,9 @@ impl StackBuilder {
     fn continue_or_jump(&mut self, c: &Code, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
         match self.frames.last() {
             Some(top) if self.frames.len() > self.floor() => {
-                if !Self::same_func(top, c) {
+                let in_entry = |ip| self.kernel.entry_text.contains(&ip);
+                let same = Self::same_func(top, c) || in_entry(top.func.addr) && in_entry(c.ip);
+                if !same {
                     // Tail call: the new function returns where the old one would have.
                     self.replace_top(c, ts, trie, sink);
                     self.stats.tail_calls += 1;
@@ -405,6 +488,7 @@ impl StackBuilder {
             child_ns,
             node,
             async_entry: false,
+            kernel: c.kernel,
         });
         sink.begin(self.tid, func, begin);
         self.orphans = Some((begin, 0));
@@ -434,31 +518,57 @@ impl StackBuilder {
     }
 
     fn iret(&mut self, c: &Code, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
-        match self.exceptions.last() {
-            Some(ex) => {
-                if c.kernel && c.ip != ex.ret {
-                    self.stats.iret_mismatch += 1;
-                }
-                let floor = ex.floor;
+        self.leave_kernel(!c.kernel, ts, sink);
+        self.continue_or_jump(c, ts, trie, sink);
+    }
+
+    /// `iret`/`sysret`: the innermost kernel entry is done; on the way to
+    /// user code, every kernel entry is (whether or not we saw each return).
+    fn leave_kernel(&mut self, to_user: bool, ts: u64, sink: &mut dyn Sink) {
+        let floor = if to_user {
+            self.exceptions.first()
+        } else {
+            self.exceptions.last()
+        };
+        match floor.map(|ex| ex.floor) {
+            Some(floor) => {
+                self.exceptions.truncate(if to_user {
+                    0
+                } else {
+                    self.exceptions.len() - 1
+                });
                 self.close_from(floor, ts, sink);
-                self.exceptions.pop();
             }
             None => {
                 // Entered the kernel before tracing started: drop kernel frames.
                 let user = self
                     .frames
                     .iter()
-                    .rposition(|f| !is_kernel_key(f))
+                    .rposition(|f| !f.kernel)
                     .map_or(0, |i| i + 1);
                 self.close_from(user, ts, sink);
             }
         }
-        self.continue_or_jump(c, ts, trie, sink);
     }
 
     /// Tracing restarted without data loss. The stack is kept; we find where
     /// in it execution continues.
     fn resume(&mut self, c: &Code, pending: End, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
+        if c.kernel {
+            if let Some(i) = self.schedule_frame() {
+                // Switched out in the scheduler and now back in: the switch-out
+                // path above `__schedule` ended when tracing paused, and we
+                // are somewhere in the switch-in path, whose callers we never
+                // saw. Returns into them replace the top frame (as after a
+                // loss) until one returns into `__schedule`.
+                self.close_from(i + 1, self.last_code_ts, sink);
+                self.exceptions.retain(|e| e.floor <= i + 1);
+                self.push_frame(c, 0, ts, trie, sink);
+                self.loss_depth = Some(i + 1);
+                self.stats.kernel_switches += 1;
+                return;
+            }
+        }
         if let Some(ex) = self.exceptions.last() {
             if ex.sync && !ex.handler_seen {
                 // The trap was handled out of view (hypervisor, SMM, filter).
@@ -505,6 +615,14 @@ impl StackBuilder {
         }
     }
 
+    /// The innermost `__schedule` frame of the current kernel entry.
+    fn schedule_frame(&self) -> Option<usize> {
+        let schedule = self.kernel.schedule?;
+        (self.floor()..self.frames.len())
+            .rev()
+            .find(|&i| self.frames[i].func == schedule)
+    }
+
     /// Closes frames `i..` (top first) at `ts`.
     fn close_from(&mut self, i: usize, ts: u64, sink: &mut dyn Sink) {
         // Frames below `i` stay; any frame pushed later was seen being called.
@@ -534,14 +652,12 @@ impl StackBuilder {
     }
 }
 
-/// Kernel functions use the reserved binary id (see addrspace::KERNEL_BIN).
-fn is_kernel_key(f: &Frame) -> bool {
-    f.func.bin == crate::addrspace::KERNEL_BIN
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Binary id of kernel functions in these tests.
+    const KERNEL: u32 = 99;
 
     #[derive(Default)]
     struct Collect {
@@ -563,15 +679,12 @@ mod tests {
         FuncKey { bin: 0, addr }
     }
     fn k(addr: u64) -> FuncKey {
-        FuncKey {
-            bin: crate::addrspace::KERNEL_BIN,
-            addr,
-        }
+        FuncKey { bin: KERNEL, addr }
     }
 
     /// Code in function `func` at `ip`, ending with `end`.
     fn code(ts: u64, func: FuncKey, ip: u64, end: End) -> Element {
-        let kernel = func.bin == crate::addrspace::KERNEL_BIN;
+        let kernel = func.bin == KERNEL;
         Element {
             ts,
             item: Item::Code(Code {
@@ -589,7 +702,7 @@ mod tests {
     }
 
     fn run(elems: &[Element]) -> (Vec<(u64, u64, u64, u32)>, Stats) {
-        let mut b = StackBuilder::new(1);
+        let mut b = StackBuilder::new(1, Kernel::default());
         let (mut trie, mut sink) = (Trie::new(), Collect::default());
         for e in elems {
             b.push(e, &mut trie, &mut sink);
@@ -822,6 +935,32 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_at_iret_completes_the_iret() {
+        // Fault at 0x205; its iret back to 0x205 takes an interrupt before
+        // 0x205 runs (the interrupt's return address is the fault's). The
+        // fault's entry ends at that iret, so the next interrupt nests in
+        // user code, not under the fault.
+        let (s, _) = run(&[
+            code(0, f(0x200), 0x200, End::Interrupt { ret: 0x205 }),
+            code(1, k(0x1000), 0x1000, End::Interrupt { ret: 0x205 }),
+            code(2, k(0x3000), 0x3000, End::Iret),
+            code(3, f(0x200), 0x205, End::Interrupt { ret: 0x208 }),
+            code(4, k(0x1000), 0x1000, End::Iret),
+            code(5, f(0x200), 0x208, End::Next),
+            code(6, f(0x200), 0x20a, End::Next),
+        ]);
+        assert_eq!(
+            s,
+            vec![
+                (0x200, 0, 6, 0),
+                (0x1000, 1, 2, 1),
+                (0x3000, 2, 3, 1),
+                (0x1000, 4, 5, 1)
+            ]
+        );
+    }
+
+    #[test]
     fn out_of_view_trap_resumes_in_place() {
         // A trap whose handler is not traced (VMEXIT/SMI): clean restart at ret.
         let (s, st) = run(&[
@@ -850,7 +989,7 @@ mod tests {
 
     #[test]
     fn out_of_view_trap_closed_when_handler_not_traced() {
-        let mut b = StackBuilder::new(1);
+        let mut b = StackBuilder::new(1, Kernel::default());
         let (mut trie, mut sink) = (Trie::new(), Collect::default());
         let user_trap = code(0, f(0x100), 0x100, End::Syscall { ret: 0x102 });
         b.push(&user_trap, &mut trie, &mut sink);
@@ -871,7 +1010,7 @@ mod tests {
     #[test]
     fn self_time_and_paths_with_recursion() {
         // r calls r calls leaf.
-        let mut b = StackBuilder::new(1);
+        let mut b = StackBuilder::new(1, Kernel::default());
         let (mut trie, mut sink) = (Trie::new(), Collect::default());
         for e in [
             code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),

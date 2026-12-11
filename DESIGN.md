@@ -3,14 +3,14 @@
 Record Intel PT next to a normal Perfetto system trace, decode PT into exact
 nested function-call slices, and merge them into that trace so call stacks sit
 under the right thread next to sched/wakeup/thread-state, CPU frequency and
-memory counters. Primary use: finding optimisation opportunities in user-space
-programs (first target: `trace_processor_shell`).
+memory counters, down into the kernel. Primary use: finding optimisation
+opportunities (first target: `trace_processor_shell`).
 
 ## Commands
 
 ```
-pt-perfetto record [-o DIR] [--duration SECS] [--aux SIZE] [--tracebox PATH]
-                   (-p PID[,PID..] | -t TID[,TID..] | -- CMD...)
+pt-perfetto record [-o DIR] [--scope user|kernel|both] [--duration SECS] [--aux SIZE]
+                   [--tracebox PATH] (-p PID[,PID..] | -t TID[,TID..] | [-a] [-- CMD...])
 pt-perfetto decode DIR [-o OUT.pftrace[.gz]] [--min-dur DUR] [-j THREADS]
 pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 ```
@@ -19,11 +19,15 @@ pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 
 | file             | content                                                              |
 |------------------|----------------------------------------------------------------------|
-| `pt.data`        | `perf record -e intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/u`, per-cpu AUX buffers |
+| `pt.data`        | `perf record --buildid-mmap -e intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/{u,k,}`, per-cpu AUX buffers; with kernel tracing a directory that also holds `kcore_dir/` (the kernel's code and kallsyms) |
 | `system.pftrace` | Perfetto: sched switch/waking, thread state, syscalls, irq, cpufreq, idle, rss_stat, process memory; streamed to disk every second |
 | `clock.txt`      | (tsc, boottime_ns) pairs sampled before and after recording         |
 | `vdso.so`        | this kernel's vdso image                                             |
-| `meta.txt`, `perfetto.cfg`, `tracebox.log` | the command line, the Perfetto config, tracebox's log |
+| `meta.txt`, `perfetto.cfg`, `tracebox.log` | the command line, scope and system-wide flag; the Perfetto config, tracebox's log |
+
+`--scope` picks user code (default), kernel code or both. Kernel tracing needs
+root: perf copies the kernel's code from `/proc/kcore`. `-a` traces every task
+(per cpu), while CMD runs or until Ctrl-C / `--duration`.
 
 With `-- CMD`, the command starts held at a barrier, perf attaches and enables
 PT, and only then is the command exec'd: tracing covers it from its first
@@ -33,17 +37,15 @@ instruction. If anything fails before that, the command never runs.
 call counts and self/total time, from the unfiltered stream). `--min-dur`
 (default 1us) drops shorter slices from the trace only.
 `verify` checks, per thread, that slice boundaries lie inside that thread's
-Running intervals and outside its syscalls. Compare two runs with
+Running intervals and that user code's lie outside its syscalls. Compare two runs with
 `pprof -diff_base before.pb.gz after.pb.gz`.
-
-Not yet: kernel tracing, system-wide (`-a`) recording.
 
 ## Pipeline
 
 ```
 perf.rs       perf.data: attrs, sideband, AUX chunks, AUX records
 units.rs      AUX streams -> units cut at PSBs; which thread wrote each byte
-addrspace.rs  per-pid executable mappings -> binaries, code bytes, exec times
+addrspace.rs  per-process address spaces (one per exec) and the kernel -> binaries, code bytes
 symbols.rs    ELF symbol tables, demangling, function ranges
 ipt.rs        libipt FFI
 x86.rs        length/class of the last instruction of a block
@@ -74,19 +76,44 @@ Past its last packet a decoder keeps going through code that needs no packets
 (direct calls and jumps) up to the first branch that does. The next unit
 starts at its PSB's FUP ip, earlier on that same path, so a unit stops
 decoding where the next one starts. Decoding in units of any size gives the
-same slices (the e2e test checks with a unit per PSB).
+same slices (the e2e test checks with a unit per PSB); only times can differ,
+by up to a timing-packet interval: at a unit's end libipt has the last MTC,
+not yet the next PSB's TSC.
 
 ### Thread attribution
 
-perf records `intel_pt` per task. When a task is scheduled out, perf closes its
-PT data with a `PERF_RECORD_AUX` carrying that task's tid, so each AUX byte
+Per task (`-p`, `-t`, CMD), perf stops PT at every context switch and closes
+the task's data with a `PERF_RECORD_AUX` carrying its tid, so each AUX byte
 range belongs to exactly one thread. Each PT restart (TIP.PGE) starts a new
 run, attributed by the byte offset where it starts. The switch sideband is a
-fallback only (counted). Runs before their process's last exec ran in an
-image that is gone and are dropped (e.g. the launcher before the workload).
+fallback only (counted).
+
+System-wide (`-a`), PT never stops: a run starts at a sync point with the task
+the switch records say is running, and with kernel tracing a new run starts
+at every entry to `__switch_to`, for the task the next switch record names.
+perf writes the switch-out record before `__switch_to` and the switch-in
+record after it. A run that starts between the two is the old task's until
+it reaches `__switch_to`; if it reaches the switch-in record's time first, it
+started after `__switch_to`, and is the new task's from its start.
+The idle task (tid 0 on every cpu) is one task per cpu (`swapper/N`).
 
 A thread runs on one cpu at a time, so merging runs from all cpus by their
 first timestamp orders each thread's execution.
+
+### Address spaces and exec
+
+Each process has an address space per exec: its mappings since the exec (or
+since perf saw it). A run decodes in the space current at its start. With
+kernel tracing a run can go on through an exec; the run moves to the new space
+at the exec's page-table switch, or at the first page-table switch after the
+exec record (the way back to user code, under page-table isolation). The
+stack builder ends the old program's frames when the new program's first user
+code runs. A binary is a path plus the identity of the mapped file (build-id,
+else inode): containers map other files at the same paths. A file that is not
+the one mapped is not decoded at all (decode errors show where it ran).
+
+Kernel code comes from perf's kcore copy, mapped in every space, with
+kallsyms for names.
 
 ### Elements
 
@@ -94,12 +121,13 @@ An element is a run of blocks in one function with no call, return or trace
 event inside:
 
 ```
-Element { ts, item: Code { func, entry, ip, ninsn, end } | Resume | Pause | Lost(loss) }
+Element { ts, item: Code { func, entry, ip, ninsn, end, kernel } | Resume | SwitchedIn | Pause | Lost(loss) }
 end = Next | Call{ret} | Ret | Syscall{ret} | Interrupt{ret} | Iret
 ```
 
 `FuncKey = (binary, function start)`: a symbol start, or for code without
-symbols the address that entered it. `.cold`/`.part.N` symbols map to their
+symbols the address that entered it (such code spans the gap between the
+functions with symbols around it, e.g. a PLT stub). `.cold`/`.part.N` symbols map to their
 parent.
 
 ### Timing
@@ -124,6 +152,18 @@ more internal overflows for no better timing.
   the sigreturn trampoline, which replaces it until the interrupted code
   resumes. An unmatched RET out of the bottom frame adopts the caller (tracing
   started below it); the caller spans everything closed at the bottom so far.
+- A call into the middle of the calling function is a jump (the kernel's
+  return-stack-buffer stuffing; `call 1f; 1: pop`).
+- Kernel entries (syscall, interrupt, exception) push a floor that returns
+  never cross; `iret`/`sysret` closes the innermost, and any move from
+  kernel to user code closes them all. An interrupt whose return address is
+  the innermost entry's was taken at its `iret`, which completed. Jumps between labels of the entry assembly
+  (`.entry.text`) stay in one frame.
+- A task switched back in inside the kernel (per task: PT restarts in the
+  scheduler; `-a`: at `__switch_to`) closes the switch-out path above
+  `__schedule` at the pause, and is somewhere in the switch-in path, whose
+  callers were never seen: returns into them replace the top frame until one
+  returns into `__schedule`.
 - Lost data keeps the stack: the frames below the gap are most likely still
   there. A return into a caller that was called during the gap replaces the
   top frame; frames that returned during the gap close at the next return into
@@ -131,9 +171,11 @@ more internal overflows for no better timing.
 
 ### Output
 
-One `TrackDescriptor` per thread with `ThreadDescriptor{pid,tid}`, set as the
-sequence's default track, interned `EventName`s, and an "Intel PT trace loss"
-track. Serialized `Trace` messages concatenate, so merge = system trace bytes
+One `TrackDescriptor` per thread with `ThreadDescriptor{pid,tid}` (per-cpu idle
+tasks: a named track) and an "Intel PT" child track for the slices, set as the
+sequence's default track (the system trace's syscall slices are on the thread
+track; kernel slices would interleave with them), interned
+`EventName`s, categories `user` / `kernel`, and an "Intel PT trace loss" track. Serialized `Trace` messages concatenate, so merge = system trace bytes
 + PT packets. Gzip output is independent 4 MiB gzip members compressed in
 parallel (a valid gzip file). Written to `.tmp`, renamed on success.
 

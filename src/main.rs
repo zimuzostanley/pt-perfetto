@@ -26,12 +26,15 @@ const USAGE: &str = "\
 pt-perfetto: Intel PT function-call slices merged into a Perfetto trace
 
 usage:
-  pt-perfetto record [-o DIR] [--duration SECS] [--aux SIZE] [--tracebox PATH]
-                     (-p PID[,PID..] | -t TID[,TID..] | -- COMMAND [ARGS..])
+  pt-perfetto record [-o DIR] [--scope user|kernel|both] [--duration SECS] [--aux SIZE]
+                     [--tracebox PATH] (-p PID[,PID..] | -t TID[,TID..] | [-a] [-- COMMAND [ARGS..]])
   pt-perfetto decode DIR [-o OUT.pftrace[.gz]] [--min-dur DUR] [-j THREADS]
   pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 
-record   needs root or kernel.perf_event_paranoid <= 0. Writes DIR (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so
+record   traces user code (default), kernel code or both, of the given tasks or, with -a,
+         of every task (while COMMAND runs, else until Ctrl-C or --duration). Needs root
+         or kernel.perf_event_paranoid <= 0; kernel tracing needs root. Writes DIR
+         (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so
 decode   writes OUT (default DIR/trace.pftrace.gz; gzipped if it ends in .gz) and a
          pprof profile OUT.pb.gz with exact call counts and self time. --min-dur
          drops shorter slices from the trace, not the profile (default 1us; 0 keeps
@@ -102,6 +105,7 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
     let mut a = Args::new(args);
     let mut out = PathBuf::from("pt-trace");
     let (mut target, mut duration, mut aux, mut tracebox) = (None, None, "64M".to_string(), None);
+    let (mut scope, mut system_wide) = (record::Scope::User, false);
     while let Some(arg) = a.next() {
         match arg {
             "-o" => out = a.value(arg)?.into(),
@@ -110,14 +114,27 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
             "--duration" => duration = Some(a.number(arg)?),
             "--aux" => aux = a.value(arg)?.into(),
             "--tracebox" => tracebox = Some(a.value(arg)?.into()),
+            "--scope" => {
+                let v = a.value(arg)?;
+                scope = record::Scope::parse(v).ok_or_else(|| {
+                    util::Error(format!(
+                        "usage: --scope: want user, kernel or both, got {v}"
+                    ))
+                })?;
+            }
+            "-a" => system_wide = true,
             "--" => target = Some(record::Target::Command(a.remaining())),
             _ => bail!("usage: unknown argument {arg}"),
         }
     }
     let target = match target {
         Some(record::Target::Command(c)) if c.is_empty() => bail!("usage: nothing after --"),
+        Some(record::Target::Pids(_) | record::Target::Tids(_)) if system_wide => {
+            bail!("usage: -a traces every task; it does not combine with -p or -t")
+        }
         Some(t) => t,
-        None => bail!("usage: say what to trace: -p, -t or -- COMMAND"),
+        None if system_wide => record::Target::All,
+        None => bail!("usage: say what to trace: -a, -p, -t or -- COMMAND"),
     };
     Ok(record::Options {
         out,
@@ -125,6 +142,8 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
         duration,
         aux_size: aux,
         tracebox,
+        scope,
+        system_wide,
     })
 }
 
@@ -240,26 +259,28 @@ fn run_decode(o: &DecodeOptions) -> Result<u8> {
     let perf = perf::PerfData::open(&o.dir.join("pt.data"))?;
     let clock = timing::Clock::load(&o.dir.join("clock.txt"))?;
     let space = AddrSpace::build(&perf, &o.dir);
-    // Decoding a rebuilt binary would follow the wrong code.
-    let changed: Vec<&str> = space
-        .binaries
-        .iter()
-        .filter(|b| b.changed)
-        .map(|b| b.path.as_str())
-        .collect();
-    if !changed.is_empty() {
-        bail!(
-            "cannot decode: changed since recording (build-id differs): {}",
-            changed.join(", ")
-        );
-    }
     let Some(time_conv) = perf.time_conv else {
         bail!("pt.data has no TIME_CONV record (perf too old?)")
     };
     if perf.mtc_freq().is_none() {
         bail!("pt.data has no intel_pt event (AUXTRACE_INFO and attrs do not match)");
     }
-    let owners = units::Owners::new(&perf);
+    // Per-task tracing stops at every context switch, and perf's AUX records
+    // say whose data each byte range is. System-wide tracing does not stop:
+    // tasks come from the switch records, and inside traced kernel code from
+    // where the switch happens.
+    let system_wide = std::fs::read_to_string(o.dir.join(record::META))
+        .is_ok_and(|m| m.lines().any(|l| l == record::META_SYSTEM_WIDE));
+    let owners = if system_wide {
+        units::Owners::default()
+    } else {
+        units::Owners::new(&perf)
+    };
+    let switch_ip = if system_wide {
+        space.kernel_symbol("__switch_to")
+    } else {
+        None
+    };
     let switches = decode::Switches::new(&perf);
     let cx = decode::Context {
         perf: &perf,
@@ -269,6 +290,7 @@ fn run_decode(o: &DecodeOptions) -> Result<u8> {
         params: decode::params(&perf),
         time_conv,
         clock,
+        switch_ip,
     };
     // Tests shrink units to put many boundaries in a small trace.
     let unit_bytes = std::env::var("PT_PERFETTO_UNIT_BYTES")
@@ -294,13 +316,16 @@ fn run_decode(o: &DecodeOptions) -> Result<u8> {
         trace: tx,
         profile: pprof::ProfileSink::default(),
     };
+    let stack_kernel = space.stack_kernel();
     let (dstats, tstats, sstats, profile) = std::thread::scope(|scope| {
         let trace = &mut trace;
         let writer = scope.spawn(move || rx.iter().flatten().for_each(|e| trace.apply(&e)));
         let (dstats, tstats) = pipeline::decode(&cx, streams, o.threads, |chunk| {
-            let b = builders
-                .entry(chunk.tid)
-                .or_insert_with(|| StackBuilder::new(chunk.tid));
+            let b = builders.entry(chunk.tid).or_insert_with(|| {
+                let pid = space.pid_of(chunk.tid);
+                let execs = space.execs(pid).map(|t| clock.ns(time_conv.ns_to_tsc(t)));
+                StackBuilder::new(chunk.tid, stack_kernel.clone()).with_execs(execs.collect())
+            });
             for e in &chunk.elements {
                 b.push(e, &mut trie, &mut sinks);
             }
@@ -406,8 +431,8 @@ impl Report<'_> {
             d.truncated,
             human_bytes(d.unsynced_bytes)
         );
-        eprintln!("decoded: {} instructions, {} blocks, {} elements, {} runs ({} attributed by switch time, {} unattributed, {} before exec dropped); {} overflows",
-            d.insns, d.blocks, d.elements, d.runs, d.attributed_by_time, d.unattributed_runs, d.pre_exec_runs, d.overflows);
+        eprintln!("decoded: {} instructions, {} blocks, {} elements, {} runs ({} attributed by switch time ({} of them started after __switch_to), {} switches in kernel code, {} unattributed, {} execs inside a run); {} overflows",
+            d.insns, d.blocks, d.elements, d.runs, d.attributed_by_time, d.after_switch, d.switches, d.unattributed_runs, d.execs_in_run, d.overflows);
         if !d.errors.is_empty() {
             let errs: Vec<String> = d
                 .errors
@@ -430,8 +455,8 @@ impl Report<'_> {
             t.stale, t.unanchored, t.untimed, t.clamped, t.max_clamp_ns);
         eprintln!("stacks: returns by address {} / by function {} / as jump {} / from signal handlers {}; callers adopted {}; tail calls {}; out-of-order times {}",
             s.ret_by_addr, s.ret_by_func, s.ret_as_jump, s.async_returns, s.callers_adopted, s.tail_calls, s.backward_ts);
-        eprintln!("restarts: resumed in place {}, deeper {}, elsewhere {}; out-of-view traps {}; losses {} (returns into lost callers {})",
-            s.resumed_in_place, s.resumed_deeper, s.resumed_elsewhere, s.out_of_view_traps, s.losses, s.ret_into_lost);
+        eprintln!("restarts: resumed in place {}, deeper {}, elsewhere {}, in the scheduler {}; out-of-view traps {}; losses {} (returns into lost callers {})",
+            s.resumed_in_place, s.resumed_deeper, s.resumed_elsewhere, s.kernel_switches, s.out_of_view_traps, s.losses, s.ret_into_lost);
         eprintln!(
             "slices: {} written, {} shorter than --min-dur dropped",
             self.slices, self.dropped_short

@@ -7,10 +7,29 @@ use crate::perf::{Event, PerfData};
 use crate::symbols::{self, SymbolTable};
 use crate::util::{self, Mmap};
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Binary id reserved for the kernel (vmlinux + modules).
-pub const KERNEL_BIN: u32 = u32::MAX - 1;
+#[derive(Debug, Clone, Copy)]
+pub struct Generation {
+    /// Perf time it started at.
+    pub since: u64,
+    pub space: SpaceId,
+    pub exec: bool,
+}
+
+/// What says that the file at a path is the one that was mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FileId<'a> {
+    BuildId(&'a [u8]),
+    Inode(u64),
+    Unknown,
+}
+
+/// Kernel code lives in the upper half of the address space.
+pub fn is_kernel(ip: u64) -> bool {
+    ip >= 0xffff_8000_0000_0000
+}
 
 /// Identifies a function independently of where it was loaded:
 /// (binary, start address in the ELF's own address space).
@@ -30,8 +49,6 @@ pub struct Binary {
     segments: Vec<(u64, u64, u64)>,
     /// Why this binary's code is unavailable, if it is.
     problem: Option<String>,
-    /// The file on disk is not the one that was recorded.
-    pub changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -50,16 +67,24 @@ pub struct Hit<'a> {
     pub elf_addr: u64,
 }
 
+/// One address space: a process from its start or an exec to its next exec.
+pub type SpaceId = u32;
+
+/// The address space of no process: only kernel code is mapped.
+pub const NO_SPACE: SpaceId = SpaceId::MAX;
+
 #[derive(Default)]
 pub struct AddrSpace {
     pub binaries: Vec<Binary>,
-    /// pid -> mappings sorted by start, non-overlapping.
-    procs: HashMap<i32, Vec<Mapping>>,
+    /// Mappings of each address space, sorted by start, non-overlapping.
+    spaces: Vec<Vec<Mapping>>,
+    /// pid -> its address spaces, oldest first, with the perf time each
+    /// started at and whether an exec started it.
+    pid_spaces: HashMap<i32, Vec<Generation>>,
     pub tid_pid: HashMap<i32, i32>,
     pub thread_names: HashMap<i32, String>,
-    /// pid -> perf time of its last exec. Earlier code ran in an image whose
-    /// mappings are gone, so it is not decoded.
-    pub exec_time: HashMap<i32, u64>,
+    /// Kernel code (from perf's kcore copy), mapped in every process.
+    kernel_maps: Vec<Mapping>,
     /// Problems that make decoding untrustworthy (missing files, build-id
     /// mismatches, conflicting mappings).
     pub problems: Vec<String>,
@@ -68,10 +93,14 @@ pub struct AddrSpace {
 impl AddrSpace {
     pub fn build(perf: &PerfData, record_dir: &Path) -> AddrSpace {
         let mut space = AddrSpace::default();
-        let mut bin_ids: HashMap<String, u32> = HashMap::new();
-        let mut paths = vec![];
-        // Build-ids from MMAP2 records; the header's build-id table is the fallback.
-        let mut build_ids: HashMap<&str, &[u8]> = perf
+        // A binary is a path and the identity of the file there: processes
+        // in other mount namespaces (containers) map other files at the
+        // same paths.
+        let mut bin_ids: HashMap<(&str, FileId), u32> = HashMap::new();
+        let mut paths: Vec<(&str, FileId)> = vec![];
+        // Without build-ids or inodes in mmap records, the header's build-id
+        // table (one per path) is the fallback.
+        let header_ids: HashMap<&str, &[u8]> = perf
             .build_ids
             .iter()
             .map(|(p, id)| (p.as_str(), id.as_slice()))
@@ -91,12 +120,17 @@ impl AddrSpace {
                     exec: true,
                     kernel: false,
                     build_id,
+                    inode,
                 } if path != "[vsyscall]" => {
-                    if !build_id.is_empty() {
-                        build_ids.insert(path, build_id);
-                    }
-                    let bin = *bin_ids.entry(path.clone()).or_insert_with(|| {
-                        paths.push(path.clone());
+                    let id = match (build_id.as_slice(), inode) {
+                        ([], Some(ino)) => FileId::Inode(*ino),
+                        ([], None) => header_ids
+                            .get(path.as_str())
+                            .map_or(FileId::Unknown, |&id| FileId::BuildId(id)),
+                        (id, _) => FileId::BuildId(id),
+                    };
+                    let bin = *bin_ids.entry((path, id)).or_insert_with(|| {
+                        paths.push((path, id));
                         paths.len() as u32 - 1
                     });
                     let map = Mapping {
@@ -105,7 +139,8 @@ impl AddrSpace {
                         pgoff: *pgoff,
                         bin,
                     };
-                    space.add_mapping(*pid, map, &paths);
+                    let id = space.current(*pid, r.id.time);
+                    space.add_mapping(*pid, id, map, &paths);
                 }
                 Event::Comm {
                     pid,
@@ -114,8 +149,7 @@ impl AddrSpace {
                     exec,
                 } => {
                     if *exec {
-                        space.procs.remove(pid);
-                        space.exec_time.insert(*pid, r.id.time);
+                        space.new_space(*pid, r.id.time, true, vec![]);
                     }
                     space.tid_pid.insert(*tid, *pid);
                     space.thread_names.insert(*tid, name.clone());
@@ -123,8 +157,9 @@ impl AddrSpace {
                 Event::Fork { pid, ppid, tid } => {
                     space.tid_pid.insert(*tid, *pid);
                     if pid != ppid {
-                        let inherited = space.procs.get(ppid).cloned().unwrap_or_default();
-                        space.procs.insert(*pid, inherited);
+                        let parent = space.current(*ppid, r.id.time);
+                        let inherited = space.spaces[parent as usize].clone();
+                        space.new_space(*pid, r.id.time, false, inherited);
                     }
                     if let Some(parent) = space.thread_names.get(ppid).cloned() {
                         space.thread_names.entry(*tid).or_insert(parent);
@@ -137,20 +172,20 @@ impl AddrSpace {
             }
         }
 
-        // Only binaries still mapped matter: the rest was replaced by an exec.
         let mut mapped = vec![false; paths.len()];
         space
-            .procs
-            .values()
+            .spaces
+            .iter()
             .flatten()
             .for_each(|m| mapped[m.bin as usize] = true);
-        space.binaries = util::par_map(&paths, |i, p| {
+        space.binaries = util::par_map(&paths, |i, &(path, id)| {
             if mapped[i] {
-                load_binary(p, record_dir, build_ids.get(p.as_str()).copied())
+                load_binary(path, record_dir, id)
             } else {
-                Binary::unused(p)
+                Binary::unused(path)
             }
         });
+        space.load_kernel(record_dir);
         let problems: Vec<String> = space
             .binaries
             .iter()
@@ -160,8 +195,135 @@ impl AddrSpace {
         space
     }
 
-    fn add_mapping(&mut self, pid: i32, map: Mapping, paths: &[String]) {
-        let maps = self.procs.entry(pid).or_default();
+    /// Kernel code and symbols, if recorded (`perf record --kcore` keeps a
+    /// copy of /proc/kcore's text and of /proc/kallsyms).
+    fn load_kernel(&mut self, record_dir: &Path) {
+        let dir = record_dir.join("pt.data/kcore_dir");
+        if !dir.exists() {
+            return;
+        }
+        let file = dir.join("kcore");
+        let data = Mmap::open(&file).ok().filter(|d| !d.is_empty());
+        let symbols = std::fs::read_to_string(dir.join("kallsyms"))
+            .map(|t| SymbolTable::from_kallsyms(&t))
+            .unwrap_or_default();
+        let segments = data
+            .as_deref()
+            .map(symbols::load_segments)
+            .unwrap_or_default();
+        let problem = if data.is_none() {
+            Some(format!(
+                "{}: cannot read; kernel code is not decoded",
+                file.display()
+            ))
+        } else if symbols.is_empty() {
+            Some(format!(
+                "{}: no kernel symbols",
+                dir.join("kallsyms").display()
+            ))
+        } else {
+            None
+        };
+        let bin = self.binaries.len() as u32;
+        self.kernel_maps = segments
+            .iter()
+            .filter(|&&(_, size, vaddr)| is_kernel(vaddr) && size > 0)
+            .map(|&(off, size, vaddr)| Mapping {
+                start: vaddr,
+                end: vaddr + size,
+                pgoff: off,
+                bin,
+            })
+            .collect();
+        self.kernel_maps.sort_by_key(|m| m.start);
+        self.binaries.push(Binary {
+            path: "[kernel]".to_string(),
+            file,
+            data,
+            symbols,
+            segments,
+            problem,
+        });
+    }
+
+    pub fn is_kernel_bin(&self, bin: u32) -> bool {
+        self.kernel_maps.first().is_some_and(|m| m.bin == bin)
+    }
+
+    /// Mappings of kernel code, present in every process.
+    pub fn kernel_mappings(&self) -> &[Mapping] {
+        &self.kernel_maps
+    }
+
+    /// The kernel's entry point for `name`, e.g. `__switch_to`.
+    pub fn kernel_symbol(&self, name: &str) -> Option<u64> {
+        let bin = &self.binaries[self.kernel_maps.first()?.bin as usize];
+        bin.symbols.find(name)
+    }
+
+    /// What the stack builder needs to know about the kernel.
+    pub fn stack_kernel(&self) -> crate::stack::Kernel {
+        let Some(map) = self.kernel_maps.first() else {
+            return Default::default();
+        };
+        let sym = |name| self.kernel_symbol(name);
+        crate::stack::Kernel {
+            schedule: sym("__schedule").map(|addr| FuncKey { bin: map.bin, addr }),
+            entry_text: sym("__entry_text_start").unwrap_or(0)
+                ..sym("__entry_text_end").unwrap_or(0),
+        }
+    }
+
+    fn new_space(&mut self, pid: i32, since: u64, exec: bool, maps: Vec<Mapping>) -> SpaceId {
+        let space = self.spaces.len() as SpaceId;
+        self.spaces.push(maps);
+        self.pid_spaces
+            .entry(pid)
+            .or_default()
+            .push(Generation { since, space, exec });
+        space
+    }
+
+    /// The address space `pid` has at `time`, made if it has none yet.
+    fn current(&mut self, pid: i32, time: u64) -> SpaceId {
+        match self.pid_spaces.get(&pid) {
+            Some(_) => self.space_of(pid, time),
+            None => self.new_space(pid, 0, false, vec![]),
+        }
+    }
+
+    /// The address space of process `pid` at perf time `time` (its first, if
+    /// `time` is earlier: e.g. mappings perf found at its start).
+    pub fn space_of(&self, pid: i32, time: u64) -> SpaceId {
+        let Some(gens) = self.pid_spaces.get(&pid) else {
+            return NO_SPACE;
+        };
+        let i = gens.partition_point(|g| g.since <= time).saturating_sub(1);
+        gens[i].space
+    }
+
+    /// The exec after `time` in process `pid`, if any.
+    pub fn next_exec(&self, pid: i32, time: u64) -> Option<Generation> {
+        let gens = self.pid_spaces.get(&pid)?;
+        gens[gens.partition_point(|g| g.since <= time)..]
+            .iter()
+            .find(|g| g.exec)
+            .copied()
+    }
+
+    /// Perf times of the execs of process `pid`.
+    pub fn execs(&self, pid: i32) -> impl Iterator<Item = u64> + '_ {
+        self.pid_spaces
+            .get(&pid)
+            .into_iter()
+            .flatten()
+            .filter(|g| g.exec)
+            .map(|g| g.since)
+    }
+
+    /// `paths`: (path, file identity) of each binary id.
+    fn add_mapping(&mut self, pid: i32, space: SpaceId, map: Mapping, paths: &[(&str, FileId)]) {
+        let maps = &mut self.spaces[space as usize];
         let overlapping: Vec<usize> = (0..maps.len())
             .filter(|&i| maps[i].start < map.end && map.start < maps[i].end)
             .collect();
@@ -170,7 +332,7 @@ impl AddrSpace {
             if old.bin != map.bin || old.pgoff != map.pgoff || old.start != map.start {
                 self.problems.push(format!(
                     "pid {pid}: {} at {:#x} replaced {} (address reuse; earlier code is decoded with the later mapping)",
-                    paths[map.bin as usize], map.start, paths[old.bin as usize]
+                    paths[map.bin as usize].0, map.start, paths[old.bin as usize].0
                 ));
             }
         }
@@ -182,12 +344,18 @@ impl AddrSpace {
         self.tid_pid.get(&tid).copied().unwrap_or(tid)
     }
 
-    pub fn mappings(&self, pid: i32) -> &[Mapping] {
-        self.procs.get(&pid).map_or(&[], |m| m.as_slice())
+    pub fn mappings(&self, space: SpaceId) -> &[Mapping] {
+        self.spaces
+            .get(space as usize)
+            .map_or(&[], |m| m.as_slice())
     }
 
-    pub fn resolve(&self, pid: i32, ip: u64) -> Option<Hit<'_>> {
-        let maps = self.procs.get(&pid)?;
+    pub fn resolve(&self, space: SpaceId, ip: u64) -> Option<Hit<'_>> {
+        let maps = if is_kernel(ip) {
+            &self.kernel_maps
+        } else {
+            self.spaces.get(space as usize)?
+        };
         let i = maps.partition_point(|m| m.start <= ip).checked_sub(1)?;
         let map = &maps[i];
         if ip >= map.end {
@@ -204,8 +372,8 @@ impl AddrSpace {
     }
 
     /// Code bytes at `ip`, up to `len` (fewer at the end of the mapping).
-    pub fn code(&self, pid: i32, ip: u64, len: usize) -> Option<&[u8]> {
-        let hit = self.resolve(pid, ip)?;
+    pub fn code(&self, space: SpaceId, ip: u64, len: usize) -> Option<&[u8]> {
+        let hit = self.resolve(space, ip)?;
         let data = hit.bin.data.as_deref()?;
         let off = (ip - hit.map.start + hit.map.pgoff) as usize;
         let end = (off + len)
@@ -229,26 +397,35 @@ impl AddrSpace {
 /// Loads a mapped binary. A file that is missing or changed since recording
 /// is left without code (`data: None`): decoding it with the wrong bytes would
 /// produce wrong call stacks, while missing code shows up as decode errors.
-fn load_binary(path: &str, record_dir: &Path, build_id: Option<&[u8]>) -> Binary {
+fn load_binary(path: &str, record_dir: &Path, id: FileId) -> Binary {
     let file = if path == "[vdso]" {
         record_dir.join("vdso.so")
     } else {
         PathBuf::from(path)
     };
+    // Code with no file: JIT-compiled (perf's //anon) or other special mappings.
+    if path.starts_with("//") || (path.starts_with('[') && path != "[vdso]") {
+        return Binary::unused(path);
+    }
     let mut data = Mmap::open(&file).ok().filter(|d| !d.is_empty());
-    let (mut problem, mut changed) = (None, false);
-    match (&data, build_id) {
-        (None, _) => {
+    let mut problem = None;
+    let same = |d: &[u8]| match id {
+        FileId::BuildId(expected) => symbols::build_id(d).as_deref() == Some(expected),
+        FileId::Inode(ino) => std::fs::metadata(&file).is_ok_and(|m| m.ino() == ino),
+        FileId::Unknown => true,
+    };
+    match &data {
+        None => {
             problem = Some(format!(
                 "{path}: cannot read {}; its code is not decoded",
                 file.display()
             ))
         }
-        (Some(d), Some(expected)) if symbols::build_id(d).as_deref() != Some(expected) => {
+        Some(d) if path != "[vdso]" && !same(d) => {
+            // Decoding with other code would follow wrong paths.
             problem = Some(format!(
-                "{path}: changed since recording (build-id differs)"
+                "{path}: not the file that was mapped (changed since recording, or another mount namespace's); its code is not decoded"
             ));
-            changed = true;
             data = None;
         }
         _ => {}
@@ -264,7 +441,6 @@ fn load_binary(path: &str, record_dir: &Path, build_id: Option<&[u8]>) -> Binary
         symbols,
         segments,
         problem,
-        changed,
     }
 }
 
@@ -278,7 +454,6 @@ impl Binary {
             symbols: SymbolTable::default(),
             segments: vec![],
             problem: None,
-            changed: false,
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use object::{Object, ObjectSegment, ObjectSymbol, SymbolKind};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// A function's address range, in the ELF's own virtual address space.
@@ -42,6 +43,22 @@ impl SymbolTable {
             }
         }
         Self::build(functions(file.dynamic_symbols()))
+    }
+
+    /// Reads a /proc/kallsyms copy: text symbols of the kernel and modules.
+    /// Sizes are not given; a function ends where the next symbol starts.
+    pub fn from_kallsyms(text: &str) -> SymbolTable {
+        let syms = text
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split_ascii_whitespace();
+                let addr = u64::from_str_radix(f.next()?, 16).ok()?;
+                let kind = f.next()?;
+                let name = f.next()?;
+                (addr != 0 && matches!(kind, "t" | "T")).then_some((addr, 0, name, kind == "T"))
+            })
+            .collect();
+        Self::build(syms)
     }
 
     /// Builds a table from (start, size, mangled name, is_global).
@@ -92,11 +109,26 @@ impl SymbolTable {
         (addr < f.end).then_some(f)
     }
 
+    /// The addresses around `addr` that no function covers (`addr` itself
+    /// not being in one): from the end of the function below to the start of
+    /// the one above.
+    pub fn gap(&self, addr: u64) -> Range<u64> {
+        let i = self.funcs.partition_point(|f| f.start <= addr);
+        let lo = i.checked_sub(1).map_or(0, |i| self.funcs[i].end);
+        let hi = self.funcs.get(i).map_or(u64::MAX, |f| f.start);
+        lo..hi
+    }
+
     /// The name of the function starting at `start` (an `owner` address).
     pub fn name_at(&self, start: u64) -> Option<&str> {
         self.lookup(start)
             .filter(|f| f.start == start)
             .map(|f| f.name.as_str())
+    }
+
+    /// Start of the function named `name` (a linear scan; for rare lookups).
+    pub fn find(&self, name: &str) -> Option<u64> {
+        self.funcs.iter().find(|f| f.name == name).map(|f| f.start)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -197,6 +229,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kallsyms() {
+        let t = SymbolTable::from_kallsyms(
+            "0000000000000000 A fixed_percpu_data\n\
+             ffffffff81000000 T _stext\n\
+             ffffffff81000100 t helper\n\
+             ffffffff81000200 D some_data\n\
+             ffffffffc0001000 t mod_fn\t[mod]\n",
+        );
+        assert_eq!(
+            t.lookup(0xffffffff81000050).map(|f| f.name.as_str()),
+            Some("_stext")
+        );
+        assert_eq!(
+            t.lookup(0xffffffff81000150).map(|f| f.end),
+            Some(0xffffffffc0001000)
+        );
+        assert_eq!(
+            t.lookup(0xffffffffc0001010).map(|f| f.name.as_str()),
+            Some("mod_fn")
+        );
+    }
+
+    #[test]
     fn lookup_and_split_parts() {
         let t = SymbolTable::build(vec![
             (0x1000, 0x20, "foo", true),
@@ -214,6 +269,9 @@ mod tests {
         let cold = t.lookup(0x2004).unwrap();
         assert_eq!((cold.name.as_str(), cold.owner), ("foo.cold", 0x1000));
         assert_eq!(t.name_at(0x1000), Some("foo"));
+        assert_eq!(t.gap(0x1030), 0x1020..0x1040);
+        assert_eq!(t.gap(0x800), 0..0x1000);
+        assert_eq!(t.gap(0x3000), 0x2010..u64::MAX);
     }
 
     #[test]

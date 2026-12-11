@@ -12,15 +12,53 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 pub enum Target {
-    /// Launch this command (as the invoking user) and trace it from exec.
+    /// Launch this command (as the invoking user) and trace it from exec;
+    /// with `system_wide`, trace everything while it runs.
     Command(Vec<String>),
     Pids(String),
     Tids(String),
+    /// Everything, until Ctrl-C or `duration` (`system_wide` is set).
+    All,
+}
+
+/// Which privilege levels PT traces.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    User,
+    Kernel,
+    Both,
+}
+
+impl Scope {
+    pub fn parse(s: &str) -> Option<Scope> {
+        match s {
+            "user" => Some(Scope::User),
+            "kernel" => Some(Scope::Kernel),
+            "both" => Some(Scope::Both),
+            _ => None,
+        }
+    }
+
+    fn traces_kernel(self) -> bool {
+        self != Scope::User
+    }
+
+    /// perf event modifier: user only, kernel only, or (no modifier) both.
+    fn modifier(self) -> &'static str {
+        match self {
+            Scope::User => "u",
+            Scope::Kernel => "k",
+            Scope::Both => "",
+        }
+    }
 }
 
 pub struct Options {
     pub out: PathBuf,
     pub target: Target,
+    pub scope: Scope,
+    /// Per-cpu tracing of every task (perf -a).
+    pub system_wide: bool,
     pub duration: Option<f64>,
     /// AUX buffer per cpu, in perf's size syntax (e.g. "64M").
     pub aux_size: String,
@@ -31,10 +69,14 @@ pub struct Options {
 /// desyncs the return stack after any gap). No CYC packets: on trace_processor
 /// workloads they caused 7x more overflows (97 vs 13) for no better timing,
 /// as decode interpolates between MTCs by instruction count.
-const PT_EVENT: &str = "intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/u";
+const PT_CONFIG: &str = "intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/";
+
+/// The record directory's description of how it was recorded, for decode.
+pub const META: &str = "meta.txt";
+pub const META_SYSTEM_WIDE: &str = "system-wide: yes";
 
 pub fn record(opts: &Options) -> Result<()> {
-    preflight()?;
+    preflight(opts)?;
     fs::create_dir_all(&opts.out).context(|| format!("create {}", opts.out.display()))?;
     let dir = &opts.out;
 
@@ -61,10 +103,16 @@ pub fn record(opts: &Options) -> Result<()> {
         s
     });
     fs::write(dir.join("clock.txt"), clock_txt)?;
-    fs::write(
-        dir.join("meta.txt"),
-        format!("args: {}\n", std::env::args().collect::<Vec<_>>().join(" ")),
-    )?;
+    let mut meta = format!(
+        "args: {}\nscope: {:?}\n",
+        std::env::args().collect::<Vec<_>>().join(" "),
+        opts.scope
+    );
+    if opts.system_wide {
+        meta += META_SYSTEM_WIDE;
+        meta += "\n";
+    }
+    fs::write(dir.join(META), meta)?;
     give_to_invoking_user(dir);
     result?;
     eprintln!(
@@ -75,15 +123,19 @@ pub fn record(opts: &Options) -> Result<()> {
     Ok(())
 }
 
-fn preflight() -> Result<()> {
+fn preflight(opts: &Options) -> Result<()> {
     if !Path::new("/sys/bus/event_source/devices/intel_pt").exists() {
         bail!("this CPU or kernel has no intel_pt PMU");
+    }
+    let root = unsafe { libc::geteuid() } == 0;
+    if opts.scope.traces_kernel() && !root {
+        bail!("kernel tracing needs root (sudo): decoding needs a copy of the kernel's code from /proc/kcore");
     }
     let paranoid: i32 = fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(2);
-    if unsafe { libc::geteuid() } != 0 && paranoid > 0 {
+    if !root && paranoid > 0 {
         bail!("needs root (sudo) or kernel.perf_event_paranoid <= 0 (it is {paranoid})");
     }
     Ok(())
@@ -91,10 +143,20 @@ fn preflight() -> Result<()> {
 
 fn perf_command(opts: &Options) -> Command {
     let mut perf = Command::new("perf");
-    perf.args(["record", "-q", "-N", "-e", PT_EVENT, "-m"])
+    // Build-ids in the mmap records identify every mapped file exactly.
+    perf.args(["record", "-q", "-N", "--buildid-mmap", "-e"])
+        .arg(format!("{PT_CONFIG}{}", opts.scope.modifier()))
+        .arg("-m")
         .arg(format!(",{}", opts.aux_size))
         .arg("-o")
         .arg(opts.out.join("pt.data"));
+    if opts.scope.traces_kernel() {
+        // Copies the kernel's code and symbols (pt.data becomes a directory).
+        perf.arg("--kcore");
+    }
+    if opts.system_wide {
+        perf.arg("-a");
+    }
     perf
 }
 
@@ -108,6 +170,7 @@ fn run_perf(opts: &Options) -> Result<()> {
             perf.args(["-t", t]);
         }
         Target::Command(cmd) => return run_command(opts, perf, cmd),
+        Target::All => {}
     }
     // Ctrl-C reaches perf through the process group; we wait for it to finish.
     let child = perf.spawn().context(|| "run perf".to_string())?;
@@ -161,9 +224,14 @@ fn run_command(opts: &Options, mut perf: Command, cmd: &[String]) -> Result<()> 
                 );
             }
         }
-        perf.args(["-D", "-1", "--control"])
-            .arg(format!("fifo:{},{}", ctl.display(), ack.display()))
-            .args(["-p", &child.id().to_string()]);
+        perf.args(["-D", "-1", "--control"]).arg(format!(
+            "fifo:{},{}",
+            ctl.display(),
+            ack.display()
+        ));
+        if !opts.system_wide {
+            perf.args(["-p", &child.id().to_string()]);
+        }
         let mut perf_child = perf.spawn().context(|| "run perf".to_string())?;
         if let Err(e) = enable(&mut perf_child, &ctl, &ack) {
             unsafe { libc::kill(perf_child.id() as i32, libc::SIGINT) };
@@ -498,15 +566,16 @@ fn invoking_user() -> (u32, u32) {
     }
 }
 
+/// Hands the record directory, recursively, to the user behind sudo.
 fn give_to_invoking_user(dir: &Path) {
     let (uid, gid) = invoking_user();
-    let mut paths = vec![dir.to_path_buf()];
-    if let Ok(entries) = fs::read_dir(dir) {
-        paths.extend(entries.flatten().map(|e| e.path()));
-    }
-    for p in paths {
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(p) = todo.pop() {
+        if let Ok(entries) = fs::read_dir(&p) {
+            todo.extend(entries.flatten().map(|e| e.path()));
+        }
         if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
-            unsafe { libc::chown(c.as_ptr(), uid, gid) };
+            unsafe { libc::lchown(c.as_ptr(), uid, gid) };
         }
     }
 }

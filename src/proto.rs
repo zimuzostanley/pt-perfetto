@@ -133,11 +133,6 @@ pub mod read {
             self.pos += n;
             Some(s)
         }
-
-        /// Byte offset of the next field; used to copy packets verbatim.
-        pub fn pos(&self) -> usize {
-            self.pos
-        }
     }
 
     impl<'a> Iterator for Fields<'a> {

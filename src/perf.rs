@@ -56,6 +56,8 @@ pub enum Event {
         exec: bool,
         kernel: bool,
         build_id: Vec<u8>,
+        /// Inode of the file, where perf gave it instead of the build-id.
+        inode: Option<u64>,
     },
     Comm {
         pid: i32,
@@ -120,6 +122,13 @@ impl TimeConv {
         self.zero
             .wrapping_add(quot.wrapping_mul(self.mult))
             .wrapping_add(((rem as u128 * self.mult as u128) >> self.shift) as u64)
+    }
+
+    /// The inverse of `tsc_to_ns`.
+    pub fn ns_to_tsc(&self, ns: u64) -> u64 {
+        ((ns.wrapping_sub(self.zero) as u128) << self.shift)
+            .checked_div(self.mult as u128)
+            .unwrap_or(0) as u64
     }
 }
 
@@ -376,18 +385,21 @@ fn parse_event(kind: u32, misc: u16, body: &[u8]) -> Option<Event> {
                 exec: true,
                 kernel,
                 build_id: vec![],
+                inode: None,
             }
         }
         10 => {
             let (pid, _tid) = (c.u32() as i32, c.u32());
             let (start, len, pgoff) = (c.u64(), c.u64(), c.u64());
-            let mut build_id = vec![];
+            let (mut build_id, mut inode) = (vec![], None);
             if misc & MISC_MMAP_BUILD_ID != 0 {
                 let n = c.u8() as usize;
                 c.bytes(3);
                 build_id = c.bytes(20)[..n.min(20)].to_vec();
             } else {
-                c.bytes(24); // maj, min, ino, ino_generation
+                c.bytes(8); // maj, min
+                inode = Some(c.u64());
+                c.u64(); // ino_generation
             }
             let prot = c.u32();
             let _flags = c.u32();
@@ -401,6 +413,7 @@ fn parse_event(kind: u32, misc: u16, body: &[u8]) -> Option<Event> {
                 exec,
                 kernel,
                 build_id,
+                inode,
             }
         }
         3 => {

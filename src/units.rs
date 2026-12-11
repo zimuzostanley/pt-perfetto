@@ -35,9 +35,9 @@ pub struct Unit {
     pub fixed_tid: Option<i32>,
     /// Data lost right before / right after this unit.
     pub loss_before: Option<Loss>,
-    /// Where the next unit starts executing, if it directly continues this
-    /// one: decoding stops there.
-    pub stop_ip: Option<u64>,
+    /// The PSB+ the next unit starts at, if it directly continues this one:
+    /// decoding stops at its ip, and its time ends this unit's last run.
+    pub stop: ipt::Psb,
     pub loss_after: Option<Loss>,
     pieces: Vec<Piece>,
     /// Estimated perf time of the unit's start; decoding goes in this order.
@@ -213,7 +213,7 @@ pub fn units(perf: &PerfData, owners: &Owners, unit_bytes: usize) -> Vec<Vec<Uni
                 cpu,
                 fixed_tid,
                 loss_before: loss,
-                stop_ip: None,
+                stop: Default::default(),
                 loss_after: None,
                 pieces: vec![],
                 time: 0,
@@ -240,11 +240,11 @@ pub fn units(perf: &PerfData, owners: &Owners, unit_bytes: usize) -> Vec<Vec<Uni
                         aux: piece.aux,
                         file: piece.file.start..piece.file.start + at,
                     });
-                    unit.stop_ip = ipt::psb_ip(&bytes[at..]);
+                    unit.stop = ipt::psb(&bytes[at..]);
                     let next = Unit {
                         pieces: vec![],
                         loss_before: None,
-                        stop_ip: None,
+                        stop: Default::default(),
                         ..unit
                     };
                     units.push(std::mem::replace(&mut unit, next));

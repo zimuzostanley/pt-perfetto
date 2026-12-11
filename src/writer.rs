@@ -18,11 +18,15 @@ const SEQ_NEEDS_INCREMENTAL_STATE: u64 = 2;
 const SLICE_BEGIN: u64 = 1;
 const SLICE_END: u64 = 2;
 const INSTANT: u64 = 3;
-const CATEGORY_IID: u64 = 1;
-pub const CATEGORY: &str = "pt";
+/// Slice categories: user code, kernel code.
+const USER_IID: u64 = 1;
+const KERNEL_IID: u64 = 2;
+pub const USER_CATEGORY: &str = "user";
+pub const KERNEL_CATEGORY: &str = "kernel";
 /// Sequence ids: one for the loss track, then one per thread.
 const LOSS_SEQUENCE: u64 = 0x5054_0000;
 const THREAD_UUID_BASE: u64 = 0x5054_0000_0000_0000;
+const PT_TRACK_UUID_BASE: u64 = 0x5055_0000_0000_0000;
 const LOSS_TRACK_UUID: u64 = 0x5054_FFFF_FFFF_FFFF;
 
 /// A frame the writer has been told about but may not have written yet.
@@ -150,7 +154,8 @@ impl<'a> TraceWriter<'a> {
     fn new_thread(&mut self, tid: i32) -> usize {
         {
             let seq = LOSS_SEQUENCE + 1 + self.threads.len() as u64;
-            let uuid = THREAD_UUID_BASE | tid as u32 as u64;
+            let thread_uuid = THREAD_UUID_BASE | tid as u32 as u64;
+            let uuid = PT_TRACK_UUID_BASE | tid as u32 as u64;
             let pid = self.space.pid_of(tid);
             let name = self
                 .space
@@ -161,10 +166,23 @@ impl<'a> TraceWriter<'a> {
             self.packet(seq, |p| {
                 p.uint(13, SEQ_INCREMENTAL_STATE_CLEARED);
                 p.message(60, |t| {
-                    t.uint(1, uuid);
-                    t.message(4, |th| {
-                        th.int(1, pid as i64).int(2, tid as i64).str(5, &name);
-                    });
+                    t.uint(1, thread_uuid);
+                    if tid <= crate::decode::IDLE_BASE {
+                        // Per-cpu idle task (tid 0 everywhere): its own track.
+                        t.str(2, &format!("swapper/{}", crate::decode::IDLE_BASE - tid));
+                    } else {
+                        t.message(4, |th| {
+                            th.int(1, pid as i64).int(2, tid as i64).str(5, &name);
+                        });
+                    }
+                });
+            });
+            // The slices go on a child track: the system trace puts the
+            // thread's syscalls on the thread track itself, and kernel slices
+            // interleaved with those would not nest.
+            self.packet(seq, |p| {
+                p.message(60, |t| {
+                    t.uint(1, uuid).str(2, "Intel PT").uint(5, thread_uuid);
                 });
                 p.message(59, |defaults| {
                     defaults.message(11, |te| {
@@ -173,7 +191,10 @@ impl<'a> TraceWriter<'a> {
                 });
                 p.message(12, |interned| {
                     interned.message(1, |c| {
-                        c.uint(1, CATEGORY_IID).str(2, CATEGORY);
+                        c.uint(1, USER_IID).str(2, USER_CATEGORY);
+                    });
+                    interned.message(1, |c| {
+                        c.uint(1, KERNEL_IID).str(2, KERNEL_CATEGORY);
                     });
                 });
             });
@@ -199,6 +220,11 @@ impl<'a> TraceWriter<'a> {
         t.interned[word] |= bit;
         let seq = t.seq;
         let name = new_name.then(|| self.space.func_name(func));
+        let category = if self.space.is_kernel_bin(func.bin) {
+            KERNEL_IID
+        } else {
+            USER_IID
+        };
         self.packet(seq, |p| {
             p.uint(8, ts).uint(13, SEQ_NEEDS_INCREMENTAL_STATE);
             if let Some(name) = &name {
@@ -209,7 +235,7 @@ impl<'a> TraceWriter<'a> {
                 });
             }
             p.message(11, |e| {
-                e.uint(9, SLICE_BEGIN).uint(10, iid).uint(3, CATEGORY_IID);
+                e.uint(9, SLICE_BEGIN).uint(10, iid).uint(3, category);
             });
         });
     }

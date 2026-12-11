@@ -1,13 +1,18 @@
 //! Classifies one x86-64 instruction: just enough to know whether a block ends
-//! in a call (and its length, for the return address), a return, or a jump.
+//! in a call (and its length, for the return address), a return, a jump, or
+//! a transfer into or out of the kernel.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Branch {
     /// Near call; the return address is `ip + len`.
     Call,
     Ret,
-    /// Any jump (direct, indirect, conditional) or far transfer.
+    /// Any jump (direct, indirect, conditional, far).
     Jump,
+    /// Into the kernel: syscall, sysenter, int n, int3; returns to `ip + len`.
+    FarCall,
+    /// Out of the kernel or an exception: sysret, sysexit, iret, far ret.
+    FarRet,
     Other,
 }
 
@@ -32,13 +37,17 @@ pub fn classify(code: &[u8]) -> Option<(Branch, usize)> {
         0xeb | 0x70..=0x7f | 0xe0..=0xe3 => (Branch::Jump, 1),
         0xc3 => (Branch::Ret, 0),
         0xc2 => (Branch::Ret, 2),
-        0xca | 0xcb | 0xcf => (Branch::Jump, if op == 0xca { 2 } else { 0 }),
+        0xca => (Branch::FarRet, 2),
+        0xcb | 0xcf => (Branch::FarRet, 0),
+        0xcc | 0xce | 0xf1 => (Branch::FarCall, 0),
+        0xcd => (Branch::FarCall, 1),
         0x0f => {
             let op2 = *code.get(i)?;
             i += 1;
             match op2 {
                 0x80..=0x8f => (Branch::Jump, 4),
-                0x05 | 0x07 | 0x34 | 0x35 => (Branch::Jump, 0), // syscall, sysret, sysenter, sysexit
+                0x05 | 0x34 => (Branch::FarCall, 0), // syscall, sysenter
+                0x07 | 0x35 => (Branch::FarRet, 0),  // sysret, sysexit
                 _ => (Branch::Other, 0),
             }
         }
@@ -118,7 +127,10 @@ mod tests {
         assert_eq!(classify(&[0xc2, 8, 0]), Some((Branch::Ret, 3)));
         assert_eq!(classify(&[0xff, 0xe0]), Some((Branch::Jump, 2))); // jmp *%rax
         assert_eq!(classify(&[0x0f, 0x84, 0, 0, 0, 0]), Some((Branch::Jump, 6)));
-        assert_eq!(classify(&[0x0f, 0x05]), Some((Branch::Jump, 2)));
+        assert_eq!(classify(&[0x0f, 0x05]), Some((Branch::FarCall, 2))); // syscall
+        assert_eq!(classify(&[0xcd, 0x80]), Some((Branch::FarCall, 2))); // int $0x80
+        assert_eq!(classify(&[0x48, 0x0f, 0x07]), Some((Branch::FarRet, 3))); // sysretq
+        assert_eq!(classify(&[0x48, 0xcf]), Some((Branch::FarRet, 2))); // iretq
         assert_eq!(classify(&[0x90]), Some((Branch::Other, 1)));
         assert_eq!(classify(&[0xe8, 0]), None);
     }
