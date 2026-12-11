@@ -1,0 +1,382 @@
+//! `record`: Intel PT via perf, a companion Perfetto system trace, and the
+//! side files decode needs (clock samples, vdso).
+
+use crate::bail;
+use crate::util::{Context, Result};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+pub enum Target {
+    /// Launch this command (as the invoking user) and trace it from exec.
+    Command(Vec<String>),
+    Pids(String),
+    Tids(String),
+}
+
+pub struct Options {
+    pub out: PathBuf,
+    pub target: Target,
+    pub duration: Option<f64>,
+    /// AUX buffer per cpu, in perf's size syntax (e.g. "64M").
+    pub aux_size: String,
+    pub tracebox: Option<PathBuf>,
+}
+
+/// PT config: cycle-accurate timing, MTC + TSC packets, and no return
+/// compression (which permanently desyncs the return stack after any gap).
+const PT_EVENT: &str = "intel_pt/cyc=1,cyc_thresh=4,mtc=1,mtc_period=3,tsc=1,noretcomp=1/u";
+
+pub fn record(opts: &Options) -> Result<()> {
+    preflight()?;
+    fs::create_dir_all(&opts.out).context(|| format!("create {}", opts.out.display()))?;
+    let dir = &opts.out;
+
+    let mut clock = sample_clock();
+    dump_vdso(&dir.join("vdso.so"))?;
+    let tracebox = match find_tracebox(opts.tracebox.as_deref()) {
+        Some(path) => Some(start_tracebox(&path, dir)?),
+        None => {
+            eprintln!("warning: tracebox not found (use --tracebox); recording without a system trace");
+            None
+        }
+    };
+
+    let result = run_perf(opts);
+
+    clock.extend(sample_clock());
+    if let Some(tb) = tracebox {
+        stop(tb, "tracebox");
+    }
+    let clock_txt: String = clock.iter().map(|(t, n)| format!("{t} {n}\n")).collect();
+    fs::write(dir.join("clock.txt"), clock_txt)?;
+    fs::write(dir.join("meta.txt"), format!("args: {}\n", std::env::args().collect::<Vec<_>>().join(" ")))?;
+    give_to_invoking_user(dir);
+    result?;
+    eprintln!("recorded to {}; next: pt-perfetto decode {}", dir.display(), dir.display());
+    Ok(())
+}
+
+fn preflight() -> Result<()> {
+    if !Path::new("/sys/bus/event_source/devices/intel_pt").exists() {
+        bail!("this CPU or kernel has no intel_pt PMU");
+    }
+    let paranoid: i32 =
+        fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(2);
+    if unsafe { libc::geteuid() } != 0 && paranoid > 0 {
+        bail!("needs root (sudo) or kernel.perf_event_paranoid <= 0 (it is {paranoid})");
+    }
+    Ok(())
+}
+
+fn perf_command(opts: &Options) -> Command {
+    let mut perf = Command::new("perf");
+    perf.args(["record", "-q", "-N", "-e", PT_EVENT, "-m"])
+        .arg(format!(",{}", opts.aux_size))
+        .arg("-o")
+        .arg(opts.out.join("pt.data"));
+    perf
+}
+
+fn run_perf(opts: &Options) -> Result<()> {
+    let mut perf = perf_command(opts);
+    match &opts.target {
+        Target::Pids(p) => {
+            perf.args(["-p", p]);
+        }
+        Target::Tids(t) => {
+            perf.args(["-t", t]);
+        }
+        Target::Command(cmd) => return run_command(opts, perf, cmd),
+    }
+    // Ctrl-C reaches perf through the process group; we wait for it to finish.
+    let child = perf.spawn().context(|| "run perf".to_string())?;
+    let _guard = IgnoreSigint::new();
+    finish_perf(child, opts.duration)
+}
+
+/// Starts the workload stopped at a barrier, attaches perf, enables PT, and
+/// only then lets the workload exec, so tracing covers it from the first
+/// instruction.
+fn run_command(opts: &Options, mut perf: Command, cmd: &[String]) -> Result<()> {
+    let (barrier_r, barrier_w) = pipe()?;
+    let (uid, gid) = invoking_user();
+    // spawn() returns only after exec, so the waiting happens in a helper
+    // (`__run-after`) that execs the real command once released.
+    let mut workload = Command::new(std::env::current_exe()?);
+    workload.arg("__run-after").arg(barrier_r.to_string()).arg("--").args(cmd);
+    unsafe {
+        workload.pre_exec(move || {
+            // Keep the read end across exec; the write end stays close-on-exec.
+            libc::fcntl(barrier_r, libc::F_SETFD, 0);
+            if libc::getuid() == 0 && uid != 0 {
+                if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut child = workload.spawn().context(|| format!("run {}", cmd[0]))?;
+    unsafe { libc::close(barrier_r) };
+
+    let ctl = opts.out.join("ctl.fifo");
+    let ack = opts.out.join("ack.fifo");
+    for f in [&ctl, &ack] {
+        let _ = fs::remove_file(f);
+        let c = std::ffi::CString::new(f.as_os_str().as_encoded_bytes()).unwrap();
+        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+            bail!("mkfifo {}: {}", f.display(), std::io::Error::last_os_error());
+        }
+    }
+    perf.args(["-D", "-1", "--control"])
+        .arg(format!("fifo:{},{}", ctl.display(), ack.display()))
+        .args(["-p", &child.id().to_string()]);
+    let perf_child = perf.spawn().context(|| "run perf".to_string())?;
+    let _guard = IgnoreSigint::new();
+
+    // Opening the fifos blocks until perf has opened its ends.
+    fs::OpenOptions::new().write(true).open(&ctl)?.write_all(b"enable\n")?;
+    let mut reply = [0u8; 4];
+    fs::File::open(&ack)?.read_exact(&mut reply)?;
+    let _ = fs::remove_file(&ctl);
+    let _ = fs::remove_file(&ack);
+
+    unsafe {
+        libc::write(barrier_w, b"g".as_ptr() as *const _, 1);
+        libc::close(barrier_w);
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        eprintln!("warning: {} exited with {status}", cmd[0]);
+    }
+    finish_perf(perf_child, Some(0.0))
+}
+
+/// Waits for perf, stopping it with SIGINT after `duration` seconds if given.
+fn finish_perf(mut perf: Child, duration: Option<f64>) -> Result<()> {
+    if let Some(secs) = duration {
+        let deadline = Instant::now() + Duration::from_secs_f64(secs);
+        while Instant::now() < deadline && perf.try_wait()?.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        unsafe { libc::kill(perf.id() as i32, libc::SIGINT) };
+    }
+    let status = perf.wait()?;
+    // We stop perf with SIGINT; it may report that as its exit status.
+    use std::os::unix::process::ExitStatusExt;
+    if !status.success() && status.code() != Some(130) && status.signal() != Some(libc::SIGINT) {
+        bail!("perf record failed: {status}");
+    }
+    Ok(())
+}
+
+/// Ignores SIGINT in this process while alive, so Ctrl-C stops perf and the
+/// workload while we stay around to finish the recording.
+struct IgnoreSigint(libc::sighandler_t);
+
+impl IgnoreSigint {
+    fn new() -> Self {
+        IgnoreSigint(unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) })
+    }
+}
+
+impl Drop for IgnoreSigint {
+    fn drop(&mut self) {
+        unsafe { libc::signal(libc::SIGINT, self.0) };
+    }
+}
+
+fn find_tracebox(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    let from_path = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|d| d.join("tracebox"));
+    from_path.chain(std::iter::once(PathBuf::from("/usr/local/bin/tracebox"))).find(|p| p.exists())
+}
+
+/// Perfetto config: scheduling, wakeups, syscalls, irqs, cpu frequency/idle,
+/// memory counters (rss_stat, per-process and system memory, PSI, thermal).
+fn perfetto_config() -> String {
+    let events = [
+        "sched/sched_switch",
+        "sched/sched_waking",
+        "sched/sched_wakeup_new",
+        "sched/sched_process_exit",
+        "sched/sched_process_free",
+        "sched/sched_blocked_reason",
+        "task/task_newtask",
+        "task/task_rename",
+        "raw_syscalls/sys_enter",
+        "raw_syscalls/sys_exit",
+        "irq/irq_handler_entry",
+        "irq/irq_handler_exit",
+        "irq/softirq_entry",
+        "irq/softirq_exit",
+        "power/cpu_frequency",
+        "power/cpu_idle",
+        "power/suspend_resume",
+        "kmem/rss_stat",
+    ];
+    let events: String = events.iter().map(|e| format!("      ftrace_events: \"{e}\"\n")).collect();
+    format!(
+        r#"buffers {{ size_kb: 262144 fill_policy: DISCARD }}
+buffers {{ size_kb: 32768 fill_policy: DISCARD }}
+data_sources {{
+  config {{
+    name: "linux.ftrace"
+    target_buffer: 0
+    ftrace_config {{
+{events}      compact_sched {{ enabled: true }}
+      symbolize_ksyms: true
+      buffer_size_kb: 16384
+      drain_period_ms: 250
+    }}
+  }}
+}}
+data_sources {{
+  config {{
+    name: "linux.process_stats"
+    target_buffer: 1
+    process_stats_config {{ scan_all_processes_on_start: true proc_stats_poll_ms: 100 }}
+  }}
+}}
+data_sources {{
+  config {{
+    name: "linux.sys_stats"
+    target_buffer: 1
+    sys_stats_config {{
+      meminfo_period_ms: 100
+      vmstat_period_ms: 100
+      stat_period_ms: 100
+      stat_counters: STAT_CPU_TIMES
+      cpufreq_period_ms: 100
+      psi_period_ms: 100
+      thermal_period_ms: 100
+    }}
+  }}
+}}
+"#
+    )
+}
+
+fn start_tracebox(tracebox: &Path, dir: &Path) -> Result<Child> {
+    let cfg = dir.join("perfetto.cfg");
+    fs::write(&cfg, perfetto_config())?;
+    let log = fs::File::create(dir.join("tracebox.log"))?;
+    let child = Command::new(tracebox)
+        .arg("--txt")
+        .arg("-c")
+        .arg(&cfg)
+        .arg("-o")
+        .arg(dir.join("system.pftrace"))
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0) // keep terminal Ctrl-C away: it must outlive perf
+        .spawn()
+        .context(|| format!("run {}", tracebox.display()))?;
+    // Ready once ftrace has sched_switch enabled.
+    let tracefs = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
+        .iter()
+        .map(Path::new)
+        .find(|p| p.join("events").exists())
+        .map(|p| p.join("events/sched/sched_switch/enable"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if tracefs.as_ref().and_then(|p| fs::read_to_string(p).ok()).is_some_and(|s| s.trim() == "1") {
+            return Ok(child);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop(child, "tracebox");
+    bail!("tracebox did not start ftrace within 10s; see {}", dir.join("tracebox.log").display());
+}
+
+fn stop(mut child: Child, what: &str) {
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    if let Err(e) = child.wait() {
+        eprintln!("warning: waiting for {what}: {e}");
+    }
+}
+
+/// (tsc, CLOCK_BOOTTIME ns) pairs; keeps the tightest-bracketed samples.
+pub fn sample_clock() -> Vec<(u64, u64)> {
+    let mut samples: Vec<(u64, u64, u64)> = (0..200)
+        .map(|_| {
+            let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+            let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+            let ns = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+            (t1 - t0, t0 + (t1 - t0) / 2, ns)
+        })
+        .collect();
+    samples.sort_unstable();
+    samples.iter().take(10).map(|&(_, tsc, ns)| (tsc, ns)).collect()
+}
+
+/// Copies this process's vdso image; it is the same for every process.
+fn dump_vdso(out: &Path) -> Result<()> {
+    let maps = fs::read_to_string("/proc/self/maps")?;
+    let Some(line) = maps.lines().find(|l| l.ends_with("[vdso]")) else { return Ok(()) };
+    let range = line.split_whitespace().next().unwrap_or("");
+    let (lo, hi) = range.split_once('-').unwrap_or(("0", "0"));
+    let (lo, hi) = (u64::from_str_radix(lo, 16).unwrap_or(0), u64::from_str_radix(hi, 16).unwrap_or(0));
+    let bytes = unsafe { std::slice::from_raw_parts(lo as *const u8, (hi - lo) as usize) };
+    fs::write(out, bytes)?;
+    Ok(())
+}
+
+/// `__run-after FD -- CMD...`: waits until FD is written (or closed), then
+/// execs CMD. Used so tracing is active before the workload starts.
+pub fn run_after(args: &[String]) -> Result<()> {
+    let (Some(fd), Some(cmd)) = (args.first().and_then(|f| f.parse::<i32>().ok()), args.get(2..)) else {
+        bail!("usage: __run-after FD -- COMMAND");
+    };
+    if cmd.is_empty() {
+        bail!("usage: __run-after FD -- COMMAND");
+    }
+    let mut b = 0u8;
+    unsafe {
+        libc::read(fd, &mut b as *mut u8 as *mut _, 1);
+        libc::close(fd);
+    }
+    let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
+    bail!("exec {}: {err}", cmd[0]);
+}
+
+fn pipe() -> Result<(i32, i32)> {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        bail!("pipe: {}", std::io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+/// The user behind sudo, or ourselves.
+fn invoking_user() -> (u32, u32) {
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok());
+    match (env("SUDO_UID"), env("SUDO_GID")) {
+        (Some(u), Some(g)) => (u, g),
+        _ => unsafe { (libc::getuid(), libc::getgid()) },
+    }
+}
+
+fn give_to_invoking_user(dir: &Path) {
+    let (uid, gid) = invoking_user();
+    let mut paths = vec![dir.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(dir) {
+        paths.extend(entries.flatten().map(|e| e.path()));
+    }
+    for p in paths {
+        if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
+            unsafe { libc::chown(c.as_ptr(), uid, gid) };
+        }
+    }
+}
