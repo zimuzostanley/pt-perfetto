@@ -10,6 +10,11 @@ and times.
 User code, kernel code, or both. One program (a command, `-p`, `-t`) or the
 whole machine (`-a`).
 
+Example: [trace_processor loading a trace and running a query](https://github.com/zimuzostanley/pt-perfetto/releases/download/example-trace/trace_processor-user-kernel.pftrace.gz),
+1.4 s of user and kernel code (8 MB; open it in
+[ui.perfetto.dev](https://ui.perfetto.dev)). It holds the PT slices only; a
+normal recording also has the system trace around them.
+
 ## Intel PT in brief
 
 PT is a hardware feature of Intel CPUs (Broadwell and later). While enabled,
