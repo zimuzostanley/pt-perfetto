@@ -2,7 +2,7 @@
 
 /// Appends protobuf fields to a byte buffer. Nested messages are written in
 /// place behind a 4-byte length that is patched afterwards (a redundant but
-/// valid varint, as protozero does), so encoding never allocates.
+/// valid varint, as protozero does), so nesting needs no extra buffers.
 #[derive(Default)]
 pub struct Encoder {
     pub buf: Vec<u8>,
@@ -73,8 +73,6 @@ impl Encoder {
 /// A protobuf reader, for tests that check what was written.
 #[cfg(test)]
 pub mod read {
-    #[allow(unused_imports)]
-    use super::*;
     /// One decoded field. Length-delimited payloads borrow from the input.
     #[derive(Clone, Copy, Debug)]
     pub enum Value<'a> {

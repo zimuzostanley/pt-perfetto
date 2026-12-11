@@ -3,6 +3,7 @@
 //! Layouts follow third_party/intel-pt.h and are pinned by `layout` tests.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::rc::Rc;
 
 #[repr(C)]
 pub struct BlockDecoder {
@@ -290,6 +291,8 @@ pub struct Params {
 /// Safe owner of a libipt block decoder over one trace buffer.
 pub struct Decoder<'a> {
     raw: *mut BlockDecoder,
+    /// The decoder reads this image; holding it keeps it alive.
+    image: Option<Rc<ImageHandle>>,
     _trace: std::marker::PhantomData<&'a [u8]>,
 }
 
@@ -323,12 +326,16 @@ impl<'a> Decoder<'a> {
         let raw = unsafe { pt_blk_alloc_decoder(&config) };
         (!raw.is_null()).then_some(Decoder {
             raw,
+            image: None,
             _trace: std::marker::PhantomData,
         })
     }
 
-    pub fn set_image(&mut self, image: &mut ImageHandle) {
-        unsafe { pt_blk_set_image(self.raw, image.raw) };
+    pub fn set_image(&mut self, image: Rc<ImageHandle>) {
+        // Fails only on null arguments.
+        let r = unsafe { pt_blk_set_image(self.raw, image.raw) };
+        debug_assert!(r >= 0);
+        self.image = Some(image);
     }
 
     pub fn sync_forward(&mut self) -> Status {
@@ -344,10 +351,10 @@ impl<'a> Decoder<'a> {
     }
 
     /// Current time: (tsc, lost_mtc, lost_cyc). `None` before the first timing packet.
-    pub fn time(&mut self) -> Option<(u64, u32, u32)> {
-        let (mut tsc, mut mtc, mut cyc) = (0, 0, 0);
-        let r = unsafe { pt_blk_time(self.raw, &mut tsc, &mut mtc, &mut cyc) };
-        (r >= 0).then_some((tsc, mtc, cyc))
+    pub fn time(&mut self) -> Option<u64> {
+        let (mut tsc, mut lost_mtc, mut lost_cyc) = (0, 0, 0);
+        let r = unsafe { pt_blk_time(self.raw, &mut tsc, &mut lost_mtc, &mut lost_cyc) };
+        (r >= 0).then_some(tsc)
     }
 
     /// Offset of the PSB the decoder last synchronized at.
@@ -370,24 +377,34 @@ impl Drop for Decoder<'_> {
     }
 }
 
-/// A libipt section cache plus the images built from it. Section caches keep
-/// libipt's decoded-block cache warm across work units, so a worker keeps one.
+/// A libipt section cache: binary sections shared by the images built from
+/// it. It keeps libipt's decoded-block cache warm across work units, so a
+/// worker keeps one. It must outlive those images.
 pub struct ImageCache {
     iscache: *mut SectionCache,
 }
 
+/// A libipt image: the sections mapped in one address space.
 pub struct ImageHandle {
     raw: *mut Image,
 }
 
+impl ImageHandle {
+    pub fn new() -> ImageHandle {
+        let raw = unsafe { pt_image_alloc(std::ptr::null()) };
+        assert!(!raw.is_null(), "libipt: out of memory");
+        ImageHandle { raw }
+    }
+}
+
 impl ImageCache {
     pub fn new() -> ImageCache {
-        ImageCache {
-            iscache: unsafe { pt_iscache_alloc(std::ptr::null()) },
-        }
+        let iscache = unsafe { pt_iscache_alloc(std::ptr::null()) };
+        assert!(!iscache.is_null(), "libipt: out of memory");
+        ImageCache { iscache }
     }
 
-    /// Adds a file-backed section; returns its id for `ImageHandle::add`.
+    /// Adds a file-backed section; returns its id for `add_to`.
     pub fn add_file(
         &mut self,
         path: &std::path::Path,
@@ -398,12 +415,6 @@ impl ImageCache {
         let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
         let isid = unsafe { pt_iscache_add_file(self.iscache, c.as_ptr(), offset, size, vaddr) };
         (isid > 0).then_some(isid)
-    }
-
-    pub fn new_image(&self) -> ImageHandle {
-        ImageHandle {
-            raw: unsafe { pt_image_alloc(std::ptr::null()) },
-        }
     }
 
     pub fn add_to(&self, image: &mut ImageHandle, isid: c_int) -> bool {

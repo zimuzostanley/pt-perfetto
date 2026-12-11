@@ -11,6 +11,7 @@ out=${1:-$(mktemp -d)}
 [ $# -gt 0 ] && shift
 tp=${TRACE_PROCESSOR:-trace_processor_shell}
 pt=$here/../../target/release/pt-perfetto
+[ -x "$pt" ] || { echo "build first: cargo build --release"; exit 1; }
 if [ "$REUSE" != 1 ]; then
   cc -O1 -g -fno-inline -fno-optimize-sibling-calls -pthread "$here/callgraph.c" -o "$out/callgraph"
   rm -rf "$out/rec"
@@ -20,7 +21,9 @@ fi
 "$pt" decode "$out/rec" --min-dur 0 2>"$out/decode.log" || [ $? -eq 3 ] || { cat "$out/decode.log"; exit 1; }
 "$tp" -q "$here/check.sql" "$out/rec/trace.pftrace.gz" >"$out/check.txt" 2>"$out/tp.log" || { cat "$out/tp.log"; exit 1; }
 if [ -d "$out/rec/pt.data/kcore_dir" ]; then
-  "$tp" -q "$here/check-kernel.sql" "$out/rec/trace.pftrace.gz" 2>>"$out/tp.log" | tail -n +2 >>"$out/check.txt"
+  "$tp" -q "$here/check-kernel.sql" "$out/rec/trace.pftrace.gz" >"$out/check-kernel.txt" 2>>"$out/tp.log" ||
+    { cat "$out/tp.log"; exit 1; }
+  tail -n +2 "$out/check-kernel.txt" >>"$out/check.txt"
 fi
 # With a system trace: slices against the sched and syscall record.
 if [ -f "$out/rec/system.pftrace" ] && ! "$pt" verify "$out/rec" --tp "$(command -v "$tp")" >"$out/verify.txt" 2>&1; then

@@ -7,19 +7,20 @@ use crate::writer::{KERNEL_CATEGORY, USER_CATEGORY};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Per thread with PT slices: every slice boundary must lie inside a
-/// Running interval of that thread (from sched_switch; kernel code also up to
-/// SWITCH_OUT_NS after one: the sched_switch event is written before the old
-/// task has switched itself out), and user code's
-/// outside its syscalls (user code cannot run during a syscall), if the
-/// system trace has them (except the syscalls in which tracing started or
-/// stopped). One CSV row per thread: tid, name, boundaries, in
-/// Running, user boundaries, user boundaries in a syscall, has scheduler data,
-/// has syscalls.
 /// How long the kernel goes on running a task after its sched_switch event
 /// (measured: under 5us).
 const SWITCH_OUT_NS: u64 = 10_000;
 
+/// Per thread with PT slices, checks that every slice boundary lies inside a
+/// Running interval of that thread (from sched_switch; kernel code may also
+/// be up to SWITCH_OUT_NS after one, as the sched_switch event is written
+/// before the old task has switched itself out). If the system trace has
+/// syscalls, also checks that user code's boundaries lie outside them (user
+/// code cannot run during a syscall), except in the syscalls in which tracing
+/// started or stopped.
+///
+/// One CSV row per thread: tid, name, boundaries, in Running, user
+/// boundaries, user boundaries in a syscall, has scheduler data, has syscalls.
 fn query() -> String {
     format!(
         r#"
@@ -107,7 +108,7 @@ pub fn verify(trace: &Path, tp: Option<&Path>) -> Result<bool> {
         bail!("trace_processor_shell not found (use --tp or $TRACE_PROCESSOR)");
     };
     let sql = std::env::temp_dir().join(format!("pt-perfetto-verify-{}.sql", std::process::id()));
-    std::fs::write(&sql, query())?;
+    std::fs::write(&sql, query()).context(|| format!("write {}", sql.display()))?;
     let out = Command::new(&tp)
         .arg("-q")
         .arg(&sql)

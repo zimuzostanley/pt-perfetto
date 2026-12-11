@@ -18,7 +18,7 @@ pub struct Generation {
     pub exec: bool,
 }
 
-/// What says that the file at a path is the one that was mapped.
+/// How we check that the file now at a path is the one that was mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FileId<'a> {
     BuildId(&'a [u8]),
@@ -284,7 +284,7 @@ impl AddrSpace {
         space
     }
 
-    /// The address space `pid` has at `time`, made if it has none yet.
+    /// The address space `pid` has at `time`; created if it has none yet.
     fn current(&mut self, pid: i32, time: u64) -> SpaceId {
         match self.pid_spaces.get(&pid) {
             Some(_) => self.space_of(pid, time),
@@ -445,7 +445,8 @@ fn load_binary(path: &str, record_dir: &Path, id: FileId) -> Binary {
 }
 
 impl Binary {
-    /// A binary no live mapping refers to: named, never read.
+    /// A binary whose code is not read: one with no file behind it (JIT code,
+    /// special mappings) or no longer mapped. Only its name is kept.
     fn unused(path: &str) -> Binary {
         Binary {
             path: path.to_string(),

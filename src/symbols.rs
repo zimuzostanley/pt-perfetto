@@ -145,19 +145,21 @@ fn functions<'d, S: ObjectSymbol<'d>>(
         .collect()
 }
 
-/// `foo.cold`, `foo.cold.3`, `foo.part.0` -> `foo`.
+/// `foo.cold`, `foo.cold.3`, `foo.part.0`, `foo.part.0.cold` -> `foo`.
 fn split_parent(name: &str) -> Option<&str> {
-    for marker in [".cold", ".part."] {
-        if let Some(i) = name.find(marker) {
-            return Some(&name[..i]);
-        }
-    }
-    None
+    let i = [".cold", ".part."]
+        .iter()
+        .filter_map(|m| name.find(m))
+        .min()?;
+    Some(&name[..i])
 }
 
 /// /usr/lib/debug/.build-id/xx/yyyy.debug for the file's build-id.
 fn debug_file(file: &object::File) -> Option<PathBuf> {
     let id = file.build_id().ok()??;
+    if id.len() < 2 {
+        return None;
+    }
     let hex: String = id.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s
@@ -286,5 +288,70 @@ mod tests {
         );
         assert_eq!(display_name("main"), "main");
         assert!(display_name(&"x".repeat(500)).len() <= 180);
+    }
+
+    #[test]
+    fn split_parts_name_their_parent() {
+        assert_eq!(split_parent("foo.cold"), Some("foo"));
+        assert_eq!(split_parent("foo.cold.3"), Some("foo"));
+        assert_eq!(split_parent("foo.part.0"), Some("foo"));
+        assert_eq!(split_parent("foo"), None);
+    }
+
+    #[test]
+    fn renamed_and_cloned_functions_are_not_split_parts() {
+        assert_eq!(split_parent("foo.llvm.123456"), None);
+        assert_eq!(split_parent("foo.constprop.0"), None);
+        assert_eq!(split_parent("foo.isra.0"), None);
+    }
+
+    #[test]
+    fn a_split_part_without_its_parent_owns_itself() {
+        let t = SymbolTable::build(vec![(0x2000, 0x10, "bar.cold", false)]);
+        assert_eq!(t.lookup(0x2000).unwrap().owner, 0x2000);
+    }
+
+    #[test]
+    fn a_cold_part_of_a_partial_function_belongs_to_the_original() {
+        let t = SymbolTable::build(vec![
+            (0x1000, 0x10, "foo", true),
+            (0x2000, 0x10, "foo.part.0", false),
+            (0x3000, 0x10, "foo.part.0.cold", false),
+        ]);
+        assert_eq!(t.lookup(0x2000).unwrap().owner, 0x1000);
+        assert_eq!(t.lookup(0x3000).unwrap().owner, 0x1000);
+    }
+
+    #[test]
+    fn rust_mangling_is_told_apart_from_cpp() {
+        assert!(is_rust("_RNvCs1234_7mycrate4main"));
+        assert!(is_rust("_ZN4core3ptr13drop_in_place17h0123456789abcdefE"));
+        assert!(is_rust(
+            "_ZN4core3ptr13drop_in_place17h0123456789abcdefE.llvm.1234"
+        ));
+        assert!(!is_rust("_ZN8perfetto15trace_processor3FooEv"));
+        // A hash-shaped segment that is not hex.
+        assert!(!is_rust("_ZN4core3ptr13drop_in_place17h0123456789abcdegE"));
+    }
+
+    #[test]
+    fn rust_names_are_demangled_without_hash_or_llvm_suffix() {
+        assert_eq!(display_name("_RNvCs1234_7mycrate4main"), "mycrate::main");
+        assert_eq!(
+            display_name("_ZN4core3ptr13drop_in_place17h0123456789abcdefE.llvm.1234"),
+            "core::ptr::drop_in_place"
+        );
+    }
+
+    #[test]
+    fn cpp_names_are_demangled_without_parameters() {
+        assert_eq!(display_name("_ZN3foo3barEiPKc"), "foo::bar");
+    }
+
+    #[test]
+    fn long_names_are_cut_at_a_char_boundary() {
+        // Byte 177, where the cut would fall, is inside a two-byte 'é'.
+        let name = format!("{}{}", "a".repeat(176), "é".repeat(20));
+        assert_eq!(display_name(&name), format!("{}...", "a".repeat(176)));
     }
 }

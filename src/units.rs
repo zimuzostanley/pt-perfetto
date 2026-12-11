@@ -33,14 +33,15 @@ pub struct Unit {
     pub cpu: i32,
     /// Set when perf used per-thread buffers: the whole stream is this thread.
     pub fixed_tid: Option<i32>,
-    /// Data lost right before / right after this unit.
+    /// Data lost right before this unit.
     pub loss_before: Option<Loss>,
     /// The PSB+ the next unit starts at, if it directly continues this one:
     /// decoding stops at its ip, and its time ends this unit's last run.
     pub stop: ipt::Psb,
+    /// Data lost right after this unit.
     pub loss_after: Option<Loss>,
     pieces: Vec<Piece>,
-    /// Estimated perf time of the unit's start; decoding goes in this order.
+    /// Perf time of (about) the unit's start; decoding goes in this order.
     pub time: u64,
 }
 
@@ -261,10 +262,208 @@ pub fn units(perf: &PerfData, owners: &Owners, unit_bytes: usize) -> Vec<Vec<Uni
                 units.push(unit);
             }
         }
+        // Order by the TSC of the unit's first PSB; failing that, by the
+        // AUX record covering its start (absent system-wide, where perf
+        // writes one only when the buffer wakes it).
+        let mut start_tsc = None;
         for u in &mut units {
-            u.time = owners.get(key, u.aux_offset(0)).map_or(0, |(_, t)| t);
+            let tsc = start_tsc.or_else(|| {
+                let bytes = &perf.map[u.pieces[0].file.clone()];
+                ipt::psb(&bytes[find_psb(bytes, 0)?..]).tsc
+            });
+            u.time = match (tsc, perf.time_conv) {
+                (Some(tsc), Some(conv)) => conv.tsc_to_ns(tsc),
+                _ => owners.get(key, u.aux_offset(0)).map_or(0, |(_, t)| t),
+            };
+            start_tsc = u.stop.tsc;
         }
         out.push(units);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perf::{AuxChunk, Event, Record, SampleId, AUX_FLAG_TRUNCATED};
+    use crate::util::Mmap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Per-cpu perf data whose file holds `file`.
+    fn perf_data(file: &[u8], chunks: Vec<AuxChunk>, records: Vec<Record>) -> PerfData {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "pt-perfetto-units-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, file).unwrap();
+        let map = Arc::new(Mmap::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        PerfData {
+            path,
+            map,
+            attrs: vec![],
+            records,
+            chunks,
+            time_conv: None,
+            pt: None,
+            cpu: None,
+            build_ids: HashMap::new(),
+        }
+    }
+
+    /// Bytes `file` of perf.data hold AUX stream bytes from `aux` on, for cpu 0.
+    fn chunk(aux: u64, file: Range<usize>) -> AuxChunk {
+        AuxChunk {
+            cpu: 0,
+            tid: 1,
+            offset: aux,
+            data: file,
+        }
+    }
+
+    fn aux_record(cpu: u32, tid: i32, time: u64, aux: Range<u64>, flags: u64) -> Record {
+        Record {
+            id: SampleId { tid, time, cpu },
+            event: Event::Aux {
+                offset: aux.start,
+                size: aux.end - aux.start,
+                flags,
+            },
+        }
+    }
+
+    /// `len` padding bytes with a PSB at each of `psbs`.
+    fn trace(len: usize, psbs: &[usize]) -> Vec<u8> {
+        let mut t = vec![0; len];
+        for &p in psbs {
+            t[p..p + PSB.len()].copy_from_slice(&PSB);
+        }
+        t
+    }
+
+    fn lens(units: &[Unit]) -> Vec<usize> {
+        units.iter().map(Unit::len).collect()
+    }
+
+    #[test]
+    fn find_psb_finds_the_first_psb_at_or_after_from() {
+        let t = trace(64, &[5, 30]);
+        assert_eq!(find_psb(&t, 0), Some(5));
+        assert_eq!(find_psb(&t, 5), Some(5));
+        assert_eq!(find_psb(&t, 6), Some(30));
+        assert_eq!(find_psb(&t, 31), None);
+    }
+
+    #[test]
+    fn find_psb_ignores_a_partial_psb_and_a_start_past_the_end() {
+        assert_eq!(find_psb(&PSB[..PSB.len() - 1], 0), None);
+        assert_eq!(find_psb(&PSB, PSB.len() + 1), None);
+    }
+
+    #[test]
+    fn owner_is_the_thread_whose_aux_record_covers_the_byte() {
+        let perf = perf_data(
+            &[],
+            vec![],
+            vec![
+                aux_record(0, 7, 1000, 0..100, 0),
+                aux_record(0, 8, 2000, 100..250, 0),
+            ],
+        );
+        let owners = Owners::new(&perf);
+        assert_eq!(owners.get(0, 0), Some((7, 1000)));
+        assert_eq!(owners.get(0, 99), Some((7, 1000)));
+        assert_eq!(owners.get(0, 100), Some((8, 2000)));
+        assert_eq!(owners.get(0, 249), Some((8, 2000)));
+    }
+
+    #[test]
+    fn bytes_outside_every_aux_record_have_no_owner() {
+        let perf = perf_data(
+            &[],
+            vec![],
+            vec![
+                aux_record(0, 7, 1000, 100..200, 0),
+                aux_record(0, 8, 2000, 300..400, 0),
+            ],
+        );
+        let owners = Owners::new(&perf);
+        assert_eq!(owners.get(0, 50), None, "before the first");
+        assert_eq!(owners.get(0, 250), None, "in a gap");
+        assert_eq!(owners.get(0, 400), None, "after the last");
+        assert_eq!(owners.get(1, 150), None, "another cpu");
+    }
+
+    #[test]
+    fn units_are_cut_at_the_first_psb_past_unit_bytes() {
+        let t = trace(160, &[0, 40, 80, 120]);
+        let perf = perf_data(&t, vec![chunk(0, 0..160)], vec![]);
+        let units = units(&perf, &Owners::default(), 50).remove(0);
+        assert_eq!(lens(&units), [80, 80]);
+        assert_eq!(units[1].aux_offset(0), 80);
+        assert!(units
+            .iter()
+            .all(|u| u.loss_before.is_none() && u.loss_after.is_none()));
+    }
+
+    #[test]
+    fn a_unit_is_not_cut_before_a_psb_of_its_own() {
+        let t = trace(50, &[10, 30]);
+        let perf = perf_data(&t, vec![chunk(0, 0..50)], vec![]);
+        let units = units(&perf, &Owners::default(), 1).remove(0);
+        assert_eq!(lens(&units), [30, 20]);
+    }
+
+    #[test]
+    fn contiguous_chunks_form_one_unit_in_stream_order() {
+        // The stream's second half is stored first in the file.
+        let mut file = trace(32, &[]);
+        file.extend(trace(32, &[0]));
+        let perf = perf_data(&file, vec![chunk(32, 0..32), chunk(0, 32..64)], vec![]);
+        let units = units(&perf, &Owners::default(), 1 << 20).remove(0);
+        assert_eq!(lens(&units), [64]);
+        assert_eq!(*units[0].data(&perf.map), trace(64, &[0]));
+        assert_eq!(units[0].aux_offset(40), 40);
+    }
+
+    #[test]
+    fn a_gap_between_chunks_is_missing_data() {
+        let t = trace(64, &[0, 32]);
+        let perf = perf_data(&t, vec![chunk(0, 0..32), chunk(100, 32..64)], vec![]);
+        let units = units(&perf, &Owners::default(), 1 << 20).remove(0);
+        assert_eq!(lens(&units), [32, 32]);
+        assert_eq!(units[0].loss_before, None);
+        assert_eq!(units[0].loss_after, Some(Loss::Missing));
+        assert_eq!(units[1].loss_before, Some(Loss::Missing));
+        assert_eq!(units[1].aux_offset(0), 100);
+    }
+
+    #[test]
+    fn a_truncated_aux_record_ends_a_segment_inside_a_chunk() {
+        let t = trace(64, &[0, 32]);
+        let truncated = aux_record(0, 7, 1000, 0..20, AUX_FLAG_TRUNCATED);
+        let perf = perf_data(&t, vec![chunk(0, 0..64)], vec![truncated]);
+        let units = units(&perf, &Owners::default(), 1 << 20).remove(0);
+        assert_eq!(lens(&units), [20, 44]);
+        assert_eq!(units[0].loss_after, Some(Loss::Truncated));
+        assert_eq!(units[1].loss_before, Some(Loss::Truncated));
+        assert_eq!(units[1].aux_offset(0), 20);
+    }
+
+    #[test]
+    fn a_truncation_at_a_chunk_boundary_ends_a_segment() {
+        let t = trace(64, &[0, 32]);
+        let truncated = aux_record(0, 7, 1000, 0..32, AUX_FLAG_TRUNCATED);
+        let perf = perf_data(
+            &t,
+            vec![chunk(0, 0..32), chunk(32, 32..64)],
+            vec![truncated],
+        );
+        let units = units(&perf, &Owners::default(), 1 << 20).remove(0);
+        assert_eq!(lens(&units), [32, 32]);
+        assert_eq!(units[1].loss_before, Some(Loss::Truncated));
+    }
 }

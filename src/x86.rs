@@ -9,7 +9,7 @@ pub enum Branch {
     Ret,
     /// Any jump (direct, indirect, conditional, far).
     Jump,
-    /// Into the kernel: syscall, sysenter, int n, int3; returns to `ip + len`.
+    /// syscall, sysenter, int n, int3, far call; returns to `ip + len`.
     FarCall,
     /// Out of the kernel or an exception: sysret, sysexit, iret, far ret.
     FarRet,
@@ -55,7 +55,8 @@ pub fn classify(code: &[u8]) -> Option<(Branch, usize)> {
             let modrm = *code.get(i)?;
             let kind = match (modrm >> 3) & 7 {
                 2 => Branch::Call,
-                3..=5 => Branch::Jump,
+                3 => Branch::FarCall,
+                4 | 5 => Branch::Jump,
                 _ => Branch::Other,
             };
             (kind, modrm_len(&code[i..])?)
@@ -133,5 +134,122 @@ mod tests {
         assert_eq!(classify(&[0x48, 0xcf]), Some((Branch::FarRet, 2))); // iretq
         assert_eq!(classify(&[0x90]), Some((Branch::Other, 1)));
         assert_eq!(classify(&[0xe8, 0]), None);
+    }
+
+    #[test]
+    fn short_jumps_take_a_rel8() {
+        assert_eq!(classify(&[0xeb, 0x10]), Some((Branch::Jump, 2))); // jmp
+        assert_eq!(classify(&[0x70, 0x10]), Some((Branch::Jump, 2))); // jo
+        assert_eq!(classify(&[0x7f, 0x10]), Some((Branch::Jump, 2))); // jg
+    }
+
+    #[test]
+    fn near_jumps_take_a_rel32() {
+        assert_eq!(classify(&[0xe9, 0, 0, 0, 0]), Some((Branch::Jump, 5))); // jmp
+        assert_eq!(classify(&[0x0f, 0x80, 0, 0, 0, 0]), Some((Branch::Jump, 6))); // jo
+        assert_eq!(classify(&[0x0f, 0x8f, 0, 0, 0, 0]), Some((Branch::Jump, 6)));
+        // jg
+    }
+
+    #[test]
+    fn loop_and_jrcxz_are_short_jumps() {
+        for op in [0xe0, 0xe1, 0xe2, 0xe3] {
+            assert_eq!(classify(&[op, 0xfe]), Some((Branch::Jump, 2)), "{op:#x}");
+        }
+    }
+
+    #[test]
+    fn indirect_jump_length_covers_modrm_sib_and_displacement() {
+        // jmp *0x8(%rax,%rcx,8)
+        assert_eq!(classify(&[0xff, 0x64, 0xc8, 0x08]), Some((Branch::Jump, 4)));
+        // jmp *0x100(%rbx)
+        assert_eq!(classify(&[0xff, 0xa3, 0, 1, 0, 0]), Some((Branch::Jump, 6)));
+        // jmp *0x12345678(%rip)
+        assert_eq!(
+            classify(&[0xff, 0x25, 0x78, 0x56, 0x34, 0x12]),
+            Some((Branch::Jump, 6))
+        );
+        // jmp *(%r12)
+        assert_eq!(classify(&[0x41, 0xff, 0x24, 0x24]), Some((Branch::Jump, 4)));
+    }
+
+    #[test]
+    fn indirect_call_length_covers_sib_and_disp32() {
+        // call *0x100(%rsp,%rax,1)
+        assert_eq!(
+            classify(&[0xff, 0x94, 0x04, 0, 1, 0, 0]),
+            Some((Branch::Call, 7))
+        );
+    }
+
+    #[test]
+    fn sib_base_rbp_with_mod_01_takes_a_disp8() {
+        // call *0x8(%rbp) through a SIB byte: base rbp means disp32 only with mod=00.
+        assert_eq!(classify(&[0xff, 0x54, 0x25, 0x08]), Some((Branch::Call, 4)));
+    }
+
+    #[test]
+    fn other_ff_forms_are_not_branches() {
+        let kind = |code: &[u8]| classify(code).map(|(kind, _)| kind);
+        assert_eq!(kind(&[0xff, 0xc0]), Some(Branch::Other)); // inc %eax
+        assert_eq!(kind(&[0xff, 0xc8]), Some(Branch::Other)); // dec %eax
+        assert_eq!(kind(&[0xff, 0x30]), Some(Branch::Other)); // push (%rax)
+    }
+
+    #[test]
+    fn far_jump_through_memory_is_a_jump() {
+        // ljmp *(%rax)
+        assert_eq!(classify(&[0xff, 0x28]), Some((Branch::Jump, 2)));
+    }
+
+    #[test]
+    fn far_call_through_memory_is_a_far_call() {
+        // lcall *(%rax)
+        assert_eq!(classify(&[0xff, 0x18]), Some((Branch::FarCall, 2)));
+    }
+
+    #[test]
+    fn prefixes_count_towards_the_length() {
+        // bnd call
+        assert_eq!(classify(&[0xf2, 0xe8, 0, 0, 0, 0]), Some((Branch::Call, 6)));
+        // bnd ret
+        assert_eq!(classify(&[0xf2, 0xc3]), Some((Branch::Ret, 2)));
+        // je with a branch-not-taken hint
+        assert_eq!(classify(&[0x2e, 0x74, 0x10]), Some((Branch::Jump, 3)));
+        // rex.W jmp *%rax
+        assert_eq!(classify(&[0x48, 0xff, 0xe0]), Some((Branch::Jump, 3)));
+        // nopw 0x0(%rax,%rax,1)
+        assert_eq!(
+            classify(&[0x66, 0x0f, 0x1f, 0x44, 0, 0]).map(|(kind, _)| kind),
+            Some(Branch::Other)
+        );
+    }
+
+    #[test]
+    fn truncated_instructions_give_none() {
+        for code in [
+            &[][..],
+            &[0x66],
+            &[0x48],
+            &[0x0f],
+            &[0xeb],
+            &[0xe9, 0, 0, 0],
+            &[0x0f, 0x84, 0, 0, 0],
+            &[0xc2, 8],
+            &[0xff],
+            &[0xff, 0x14],
+            &[0xff, 0x15, 0, 0],
+        ] {
+            assert_eq!(classify(code), None, "{code:02x?}");
+        }
+    }
+
+    #[test]
+    fn instructions_longer_than_15_bytes_are_rejected() {
+        let mut code = vec![0x66; 14];
+        code.push(0xc3);
+        assert_eq!(classify(&code), Some((Branch::Ret, 15)));
+        code.insert(0, 0x66);
+        assert_eq!(classify(&code), None);
     }
 }

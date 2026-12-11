@@ -20,7 +20,7 @@ union all
 -- Misnested: rec/leaf/migrate whose parent is not round_/rec.
 select 'misnested ' || s.name || ' under ' || coalesce(p.name, '(root)'), count(*)
 from slice s left join slice p on s.parent_id = p.id
-where s.name in ('rec', 'leaf', 'migrate') and coalesce(p.name, '') not in ('round_', 'rec', 'migrate')
+where s.name in ('rec', 'leaf', 'migrate') and coalesce(p.name, '') not in ('round_', 'rec')
 group by s.name, p.name
 union all
 -- Every round_: 2 migrate + 2 rec direct children, 42 rec and 42 leaf below.

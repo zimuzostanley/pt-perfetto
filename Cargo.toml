@@ -2,6 +2,11 @@
 name = "pt-perfetto"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.83"
+description = "Intel Processor Trace function-call slices merged into a Perfetto trace"
+license = "Apache-2.0"
+repository = "https://github.com/zimuzostanley/pt-perfetto"
+publish = false
 
 [dependencies]
 cpp_demangle = "0.6.0"

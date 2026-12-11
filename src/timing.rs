@@ -80,7 +80,7 @@ pub struct Stats {
     pub stale: u64,
     /// Groups with no later timestamp to interpolate towards.
     pub unanchored: u64,
-    /// Streams with no timing packet at all.
+    /// `finish` calls (runs, or the tail of a unit) with no timing packet.
     pub untimed: u64,
     pub clamped: u64,
     pub max_clamp_ns: u64,
@@ -96,8 +96,7 @@ impl Stats {
     }
 }
 
-/// Times one cpu stream incrementally, so a stream of any length is timed in
-/// bounded memory. Elements are `observe`d as they are produced; a prefix
+/// Times one unit's runs incrementally, so they are timed in bounded memory. Elements are `observe`d as they are produced; a prefix
 /// whose interpolation anchor is known is then `finish`ed (raw TSC -> ns).
 /// The order of elements is never changed.
 pub struct Timer {
@@ -317,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn untimed_unit_is_reported() {
+    fn untimed_run_is_reported() {
         let mut e = vec![code(0, 1), code(0, 1)];
         let mut s = Stats::default();
         assign(&mut e, &identity(), &mut s);
@@ -334,5 +333,43 @@ mod tests {
         assert_eq!(c.ns(5_000_000_000), 1000);
         assert_eq!(c.ns(5_000_000_000 + 2_500_000_000), 1_000_001_000);
         assert!(Clock::fit(&pairs[..1]).is_none());
+    }
+
+    #[test]
+    fn finishing_in_pieces_matches_finishing_at_once() {
+        let mut at_once = vec![code(100, 1), code(100, 1), code(200, 1), code(300, 1)];
+        let mut s = Stats::default();
+        assign(&mut at_once, &identity(), &mut s);
+
+        let mut t = Timer::new(identity());
+        let mut first = vec![code(100, 1), code(100, 1)];
+        let mut second = vec![code(200, 1), code(300, 1)];
+        first.iter_mut().for_each(|e| t.observe(e));
+        t.finish(&mut first, Some(200));
+        second.iter_mut().for_each(|e| t.observe(e));
+        t.finish(&mut second, None);
+        assert_eq!([times(&first), times(&second)].concat(), times(&at_once));
+    }
+
+    #[test]
+    fn unknown_times_take_the_last_time_of_the_previous_finish() {
+        let mut t = Timer::new(identity());
+        let mut first = vec![code(100, 1), code(200, 1)];
+        t.finish(&mut first, None);
+        let mut second = vec![code(0, 1)];
+        t.finish(&mut second, None);
+        assert_eq!(times(&second), [200]);
+        assert_eq!(t.stats.untimed, 0);
+    }
+
+    #[test]
+    fn time_never_goes_back_across_finish_calls() {
+        let mut t = Timer::new(identity());
+        let mut first = vec![code(200, 1)];
+        t.finish(&mut first, None);
+        let mut second = vec![code(150, 1), code(250, 1)];
+        t.finish(&mut second, None);
+        assert_eq!(times(&second), [200, 250]);
+        assert_eq!((t.stats.clamped, t.stats.max_clamp_ns), (1, 50));
     }
 }

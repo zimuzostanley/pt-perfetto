@@ -1,5 +1,6 @@
 //! Streaming Perfetto output: the system trace, then PT slices written as the
-//! stack builders produce them. Memory use does not grow with trace length.
+//! stack builders produce them. Memory grows with the number of threads,
+//! functions and losses, not with the number of slices.
 
 use crate::addrspace::{AddrSpace, FuncKey};
 use crate::proto::Encoder;
@@ -27,6 +28,56 @@ const LOSS_SEQUENCE: u64 = 0x5054_0000;
 const THREAD_UUID_BASE: u64 = 0x5054_0000_0000_0000;
 const PT_TRACK_UUID_BASE: u64 = 0x5055_0000_0000_0000;
 const LOSS_TRACK_UUID: u64 = 0x5054_FFFF_FFFF_FFFF;
+
+/// Field numbers in perfetto's trace protos (protos/perfetto/trace/).
+mod field {
+    pub const TRACE_PACKET: u32 = 1;
+    pub mod packet {
+        pub const TIMESTAMP: u32 = 8;
+        pub const SEQUENCE_ID: u32 = 10;
+        pub const TRACK_EVENT: u32 = 11;
+        pub const INTERNED_DATA: u32 = 12;
+        pub const SEQUENCE_FLAGS: u32 = 13;
+        pub const DEFAULTS: u32 = 59;
+        pub const TRACK_DESCRIPTOR: u32 = 60;
+    }
+    /// `TrackEvent`; `TRACK_UUID` is also `TrackEventDefaults.track_uuid`.
+    pub mod event {
+        pub const CATEGORY_IIDS: u32 = 3;
+        pub const DEBUG_ANNOTATIONS: u32 = 4;
+        pub const TYPE: u32 = 9;
+        pub const NAME_IID: u32 = 10;
+        pub const TRACK_UUID: u32 = 11;
+        pub const NAME: u32 = 23;
+    }
+    /// `TracePacketDefaults`.
+    pub mod defaults {
+        pub const TRACK_EVENT: u32 = 11;
+    }
+    pub mod track {
+        pub const UUID: u32 = 1;
+        pub const NAME: u32 = 2;
+        pub const THREAD: u32 = 4;
+        pub const PARENT_UUID: u32 = 5;
+    }
+    pub mod thread {
+        pub const PID: u32 = 1;
+        pub const TID: u32 = 2;
+        pub const NAME: u32 = 5;
+    }
+    pub mod interned {
+        pub const CATEGORIES: u32 = 1;
+        pub const NAMES: u32 = 2;
+        /// `EventCategory` and `EventName`.
+        pub const IID: u32 = 1;
+        pub const NAME: u32 = 2;
+    }
+    pub mod annotation {
+        pub const STRING_VALUE: u32 = 6;
+        pub const NAME: u32 = 10;
+    }
+}
+use field::{annotation, event, interned, packet, thread, track};
 
 /// A frame the writer has been told about but may not have written yet.
 struct Open {
@@ -100,9 +151,10 @@ impl<'a> TraceWriter<'a> {
             losses: vec![],
         };
         tw.packet(LOSS_SEQUENCE, |p| {
-            p.uint(13, SEQ_INCREMENTAL_STATE_CLEARED);
-            p.message(60, |t| {
-                t.uint(1, LOSS_TRACK_UUID).str(2, "Intel PT trace loss");
+            p.uint(packet::SEQUENCE_FLAGS, SEQ_INCREMENTAL_STATE_CLEARED);
+            p.message(packet::TRACK_DESCRIPTOR, |t| {
+                t.uint(track::UUID, LOSS_TRACK_UUID)
+                    .str(track::NAME, "Intel PT trace loss");
             });
         });
         Ok(tw)
@@ -111,55 +163,32 @@ impl<'a> TraceWriter<'a> {
     /// The loss track: one slice per stretch of time with data lost (on any
     /// thread), named by cause; threads and details in its args.
     fn write_losses(&mut self) {
-        let mut losses = std::mem::take(&mut self.losses);
-        losses.sort_by_key(|l| (l.begin, l.end));
-        let mut i = 0;
-        while i < losses.len() {
-            let mut end = losses[i].end;
-            let mut j = i + 1;
-            while j < losses.len() && losses[j].begin <= end {
-                end = end.max(losses[j].end);
-                j += 1;
-            }
-            let group = &losses[i..j];
-            let distinct = |f: &dyn Fn(&Lost) -> Option<String>| {
-                let mut v: Vec<String> = vec![];
-                for s in group.iter().filter_map(f) {
-                    if !v.contains(&s) {
-                        v.push(s);
-                    }
-                }
-                v.join(", ")
-            };
-            let name = distinct(&|l| Some(loss_cause(l.loss).to_string()));
-            let threads = distinct(&|l| Some(l.tid.to_string()));
-            let details = distinct(&|l| loss_detail(l.loss));
-            let begin = group[0].begin;
+        for m in merge_losses(std::mem::take(&mut self.losses)) {
             self.packet(LOSS_SEQUENCE, |p| {
-                p.uint(8, begin);
-                p.message(11, |e| {
-                    e.uint(9, SLICE_BEGIN)
-                        .uint(11, LOSS_TRACK_UUID)
-                        .str(23, &name);
-                    let mut arg = |k: &str, v: &str| {
-                        e.message(4, |a| {
-                            a.str(10, k).str(6, v);
+                p.uint(packet::TIMESTAMP, m.begin);
+                p.message(packet::TRACK_EVENT, |e| {
+                    e.uint(event::TYPE, SLICE_BEGIN)
+                        .uint(event::TRACK_UUID, LOSS_TRACK_UUID)
+                        .str(event::NAME, &m.name);
+                    for (key, value) in [
+                        ("threads", &m.threads),
+                        ("losses", &m.count.to_string()),
+                        ("detail", &m.detail),
+                    ] {
+                        e.message(event::DEBUG_ANNOTATIONS, |a| {
+                            a.str(annotation::NAME, key)
+                                .str(annotation::STRING_VALUE, value);
                         });
-                    };
-                    arg("threads", &threads);
-                    arg("losses", &group.len().to_string());
-                    if !details.is_empty() {
-                        arg("detail", &details);
                     }
                 });
             });
             self.packet(LOSS_SEQUENCE, |p| {
-                p.uint(8, end);
-                p.message(11, |e| {
-                    e.uint(9, SLICE_END).uint(11, LOSS_TRACK_UUID);
+                p.uint(packet::TIMESTAMP, m.end);
+                p.message(packet::TRACK_EVENT, |e| {
+                    e.uint(event::TYPE, SLICE_END)
+                        .uint(event::TRACK_UUID, LOSS_TRACK_UUID);
                 });
             });
-            i = j;
         }
     }
 
@@ -181,8 +210,8 @@ impl<'a> TraceWriter<'a> {
     fn packet(&mut self, seq: u64, f: impl FnOnce(&mut Encoder)) {
         let mut trace = std::mem::take(&mut self.scratch);
         trace.buf.clear();
-        trace.message(1, |p| {
-            p.uint(10, seq);
+        trace.message(field::TRACE_PACKET, |p| {
+            p.uint(packet::SEQUENCE_ID, seq);
             f(p);
         });
         if self.error.is_none() {
@@ -210,58 +239,62 @@ impl<'a> TraceWriter<'a> {
     }
 
     fn new_thread(&mut self, tid: i32) -> usize {
-        {
-            let seq = LOSS_SEQUENCE + 1 + self.threads.len() as u64;
-            let thread_uuid = THREAD_UUID_BASE | tid as u32 as u64;
-            let uuid = PT_TRACK_UUID_BASE | tid as u32 as u64;
-            let pid = self.space.pid_of(tid);
-            let name = if tid <= crate::decode::IDLE_BASE {
-                // Per-cpu idle task (tid 0 everywhere): its own track.
-                format!("swapper/{}", crate::decode::IDLE_BASE - tid)
-            } else {
-                let name = self.space.thread_names.get(&tid);
-                name.cloned().unwrap_or_else(|| tid.to_string())
-            };
-            self.packet(seq, |p| {
-                p.uint(13, SEQ_INCREMENTAL_STATE_CLEARED);
-                p.message(60, |t| {
-                    t.uint(1, thread_uuid);
-                    if tid <= crate::decode::IDLE_BASE {
-                        t.str(2, &name);
-                    } else {
-                        t.message(4, |th| {
-                            th.int(1, pid as i64).int(2, tid as i64).str(5, &name);
-                        });
-                    }
+        let seq = LOSS_SEQUENCE + 1 + self.threads.len() as u64;
+        let thread_uuid = THREAD_UUID_BASE | tid as u32 as u64;
+        let uuid = PT_TRACK_UUID_BASE | tid as u32 as u64;
+        let pid = self.space.pid_of(tid);
+        let name = if tid <= crate::decode::IDLE_BASE {
+            // Per-cpu idle task (tid 0 everywhere): its own track.
+            format!("swapper/{}", crate::decode::IDLE_BASE - tid)
+        } else {
+            let name = self.space.thread_names.get(&tid);
+            name.cloned().unwrap_or_else(|| tid.to_string())
+        };
+        self.packet(seq, |p| {
+            p.uint(packet::SEQUENCE_FLAGS, SEQ_INCREMENTAL_STATE_CLEARED);
+            p.message(packet::TRACK_DESCRIPTOR, |t| {
+                t.uint(track::UUID, thread_uuid);
+                if tid <= crate::decode::IDLE_BASE {
+                    t.str(track::NAME, &name);
+                } else {
+                    t.message(track::THREAD, |th| {
+                        th.int(thread::PID, pid as i64)
+                            .int(thread::TID, tid as i64)
+                            .str(thread::NAME, &name);
+                    });
+                }
+            });
+        });
+        // The slices go on a child track named like the thread: the system
+        // trace puts the thread's syscalls on the thread track itself, and
+        // kernel slices interleaved with those would not nest.
+        self.packet(seq, |p| {
+            p.message(packet::TRACK_DESCRIPTOR, |t| {
+                t.uint(track::UUID, uuid)
+                    .str(track::NAME, &name)
+                    .uint(track::PARENT_UUID, thread_uuid);
+            });
+            p.message(packet::DEFAULTS, |defaults| {
+                defaults.message(field::defaults::TRACK_EVENT, |te| {
+                    te.uint(event::TRACK_UUID, uuid);
                 });
             });
-            // The slices go on a child track named like the thread: the system
-            // trace puts the thread's syscalls on the thread track itself, and
-            // kernel slices interleaved with those would not nest.
-            self.packet(seq, |p| {
-                p.message(60, |t| {
-                    t.uint(1, uuid).str(2, &name).uint(5, thread_uuid);
+            p.message(packet::INTERNED_DATA, |data| {
+                data.message(interned::CATEGORIES, |c| {
+                    c.uint(interned::IID, USER_IID)
+                        .str(interned::NAME, USER_CATEGORY);
                 });
-                p.message(59, |defaults| {
-                    defaults.message(11, |te| {
-                        te.uint(11, uuid);
-                    });
-                });
-                p.message(12, |interned| {
-                    interned.message(1, |c| {
-                        c.uint(1, USER_IID).str(2, USER_CATEGORY);
-                    });
-                    interned.message(1, |c| {
-                        c.uint(1, KERNEL_IID).str(2, KERNEL_CATEGORY);
-                    });
+                data.message(interned::CATEGORIES, |c| {
+                    c.uint(interned::IID, KERNEL_IID)
+                        .str(interned::NAME, KERNEL_CATEGORY);
                 });
             });
-            self.threads.push(ThreadOut {
-                seq,
-                interned: vec![],
-                open: vec![],
-            });
-        }
+        });
+        self.threads.push(ThreadOut {
+            seq,
+            interned: vec![],
+            open: vec![],
+        });
         self.thread_index.insert(tid, self.threads.len() - 1);
         self.threads.len() - 1
     }
@@ -284,16 +317,19 @@ impl<'a> TraceWriter<'a> {
             USER_IID
         };
         self.packet(seq, |p| {
-            p.uint(8, ts).uint(13, SEQ_NEEDS_INCREMENTAL_STATE);
+            p.uint(packet::TIMESTAMP, ts)
+                .uint(packet::SEQUENCE_FLAGS, SEQ_NEEDS_INCREMENTAL_STATE);
             if let Some(name) = &name {
-                p.message(12, |interned| {
-                    interned.message(2, |n| {
-                        n.uint(1, iid).str(2, name);
+                p.message(packet::INTERNED_DATA, |data| {
+                    data.message(interned::NAMES, |n| {
+                        n.uint(interned::IID, iid).str(interned::NAME, name);
                     });
                 });
             }
-            p.message(11, |e| {
-                e.uint(9, SLICE_BEGIN).uint(10, iid).uint(3, category);
+            p.message(packet::TRACK_EVENT, |e| {
+                e.uint(event::TYPE, SLICE_BEGIN)
+                    .uint(event::NAME_IID, iid)
+                    .uint(event::CATEGORY_IIDS, category);
             });
         });
     }
@@ -301,9 +337,10 @@ impl<'a> TraceWriter<'a> {
     fn write_end(&mut self, ti: usize, ts: u64) {
         let seq = self.threads[ti].seq;
         self.packet(seq, |p| {
-            p.uint(8, ts).uint(13, SEQ_NEEDS_INCREMENTAL_STATE);
-            p.message(11, |e| {
-                e.uint(9, SLICE_END);
+            p.uint(packet::TIMESTAMP, ts)
+                .uint(packet::SEQUENCE_FLAGS, SEQ_NEEDS_INCREMENTAL_STATE);
+            p.message(packet::TRACK_EVENT, |e| {
+                e.uint(event::TYPE, SLICE_END);
             });
         });
     }
@@ -521,13 +558,65 @@ pub fn loss_cause(loss: Loss) -> &'static str {
     }
 }
 
-fn loss_detail(loss: Loss) -> Option<String> {
+fn loss_detail(loss: Loss) -> String {
     match loss {
-        Loss::Overflow => Some("PT buffer overflow in the cpu".into()),
-        Loss::Truncated => Some("perf's AUX buffer was full".into()),
-        Loss::Missing => Some("bytes missing between AUX chunks".into()),
-        Loss::Decode(code) => Some(crate::ipt::errstr(code)),
+        Loss::Overflow => "the cpu's internal PT buffer overflowed".into(),
+        Loss::Truncated => "perf's AUX buffer was full".into(),
+        Loss::Missing => "bytes missing between AUX chunks".into(),
+        Loss::Decode(code) => crate::ipt::errstr(code),
     }
+}
+
+/// One slice of the loss track: overlapping or touching losses merged.
+#[derive(Debug, PartialEq)]
+struct MergedLoss {
+    begin: u64,
+    end: u64,
+    /// Distinct causes, in order of first appearance, comma separated;
+    /// likewise `threads` and `detail`.
+    name: String,
+    threads: String,
+    detail: String,
+    count: usize,
+}
+
+fn merge_losses(mut losses: Vec<Lost>) -> Vec<MergedLoss> {
+    losses.sort_by_key(|l| (l.begin, l.end));
+    let mut out = vec![];
+    let mut rest = &losses[..];
+    while let Some(first) = rest.first() {
+        let mut end = first.end;
+        let n = rest
+            .iter()
+            .take_while(|l| {
+                let overlaps = l.begin <= end;
+                if overlaps {
+                    end = end.max(l.end);
+                }
+                overlaps
+            })
+            .count();
+        let (group, tail) = rest.split_at(n);
+        let distinct = |f: fn(&Lost) -> String| {
+            let mut v: Vec<String> = vec![];
+            for s in group.iter().map(f) {
+                if !v.contains(&s) {
+                    v.push(s);
+                }
+            }
+            v.join(", ")
+        };
+        out.push(MergedLoss {
+            begin: first.begin,
+            end,
+            name: distinct(|l| loss_cause(l.loss).to_string()),
+            threads: distinct(|l| l.tid.to_string()),
+            detail: distinct(|l| loss_detail(l.loss)),
+            count: n,
+        });
+        rest = tail;
+    }
+    out
 }
 
 /// Data lost on one thread, from `begin` to `end`.
@@ -536,4 +625,49 @@ struct Lost {
     end: u64,
     tid: i32,
     loss: Loss,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lost(begin: u64, end: u64, tid: i32, loss: Loss) -> Lost {
+        Lost {
+            begin,
+            end,
+            tid,
+            loss,
+        }
+    }
+
+    #[test]
+    fn losses_merge_where_they_overlap_or_touch() {
+        let merged = merge_losses(vec![
+            lost(30, 40, 2, Loss::Truncated),
+            lost(10, 20, 1, Loss::Overflow),
+            lost(15, 30, 2, Loss::Overflow),
+            lost(50, 60, 1, Loss::Missing),
+        ]);
+        let spans: Vec<_> = merged
+            .iter()
+            .map(|m| (m.begin, m.end, m.count, m.name.as_str(), m.threads.as_str()))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (10, 40, 3, "overflow, AUX buffer full", "1, 2"),
+                (50, 60, 1, "AUX data missing", "1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn contained_loss_does_not_shorten_the_slice() {
+        let merged = merge_losses(vec![
+            lost(10, 100, 1, Loss::Overflow),
+            lost(20, 30, 2, Loss::Overflow),
+        ]);
+        assert_eq!((merged.len(), merged[0].end, merged[0].count), (1, 100, 2));
+        assert_eq!(merged[0].name, "overflow");
+    }
 }

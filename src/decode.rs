@@ -2,8 +2,12 @@
 //!
 //! Tracing for a task stops when it is scheduled out (or enters the kernel,
 //! when only user space is traced) and restarts (TIP.PGE) when a traced task
-//! runs again, so a unit's output is cut into runs at each restart. The
-//! thread of a run is the one perf's AUX records say wrote those bytes.
+//! runs again, so a unit's output is cut into runs at each restart.
+//!
+//! The thread of a run comes from perf's AUX records (which thread's time
+//! slice wrote those bytes) or, when tracing every task (`-a`), from perf's
+//! context-switch records at the run's start time. With kernel tracing a run
+//! can also go on across a switch (through `__switch_to`) into the next task.
 
 use crate::addrspace::{AddrSpace, FuncKey, Generation, SpaceId, NO_SPACE};
 use crate::ipt::{self, Block, Decoder, Event, ImageCache, ImageHandle, Params};
@@ -14,6 +18,7 @@ use crate::units::{self, Owners, Unit};
 use crate::x86::{self, Branch};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 
 /// The page-table base in CR3, without the PCID (low 12 bits) and the
 /// kernel/user table selector of page-table isolation (bit 12).
@@ -148,6 +153,7 @@ pub struct Stats {
     pub errors: BTreeMap<i32, u64>,
     /// (binary, elf address, error code) -> count.
     pub error_sites: HashMap<(u32, u64, i32), u64>,
+    /// Code blocks at addresses no mapping covers.
     pub unresolved_ips: u64,
 }
 
@@ -211,7 +217,8 @@ pub struct Context<'a> {
 /// Decodes units. libipt's section cache (with its decoded-block cache) and
 /// one image per process live as long as this, so a thread keeps one.
 pub struct Worker<'a> {
-    images: HashMap<SpaceId, ImageHandle>,
+    /// Declared before `cache`, so dropped before it.
+    images: HashMap<SpaceId, Rc<ImageHandle>>,
     cache: ImageCache,
     cx: &'a Context<'a>,
 }
@@ -225,10 +232,10 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn image(&mut self, id: SpaceId) -> &mut ImageHandle {
+    fn image(&mut self, id: SpaceId) -> Rc<ImageHandle> {
         let (space, cache) = (self.cx.space, &mut self.cache);
-        self.images.entry(id).or_insert_with(|| {
-            let mut image = cache.new_image();
+        let image = self.images.entry(id).or_insert_with(|| {
+            let mut image = ImageHandle::new();
             for m in space.mappings(id).iter().chain(space.kernel_mappings()) {
                 let bin = &space.binaries[m.bin as usize];
                 let Some(data) = &bin.data else { continue };
@@ -237,8 +244,9 @@ impl<'a> Worker<'a> {
                     cache.add_to(&mut image, isid);
                 }
             }
-            image
-        })
+            Rc::new(image)
+        });
+        Rc::clone(image)
     }
 
     pub fn decode(&mut self, unit: &Unit) -> Output {
@@ -260,7 +268,7 @@ impl<'a> Worker<'a> {
             if let Some(loss) = unit.loss_after {
                 out.lost(out.last_tsc, loss);
             }
-            out.end_run(unit.stop.tsc.or(dec.time().map(|t| t.0)));
+            out.end_run(unit.stop.tsc.or(dec.time()));
         }
         stats.elements = out.elements;
         stats.runs = out.runs;
@@ -330,7 +338,7 @@ impl<'a> Worker<'a> {
 
     /// Starts a run for whoever wrote the data at the decoder's position.
     fn start_run(&mut self, unit: &Unit, dec: &mut Decoder, out: &mut Builder, stats: &mut Stats) {
-        let tsc = dec.time().map_or(out.last_tsc, |t| t.0);
+        let tsc = dec.time().unwrap_or(out.last_tsc);
         let running = self.attribute(unit, dec.offset(), tsc, stats);
         out.start_run(running.tid, self.cx.time_conv.tsc_to_ns(tsc));
         out.switching_to = running
@@ -378,13 +386,13 @@ impl<'a> Worker<'a> {
                         if (block.ip..=block.end_ip).contains(&stop) {
                             // Straight-line code up to the stop; its final branch is the next unit's.
                             block.iclass = ipt::iclass::OTHER;
-                            out.block(&block, dec.time().map_or(0, |t| t.0), stats);
+                            out.block(&block, dec.time().unwrap_or(0), stats);
                             break;
                         }
                     }
                     // A block can carry valid instructions even when an error follows.
                     if block.ninsn > 0 {
-                        let tsc = dec.time().map_or(0, |t| t.0);
+                        let tsc = dec.time().unwrap_or(0);
                         if self.cx.switch_ip == Some(block.ip) {
                             self.switch_task(unit, tsc, dec, out, stats);
                         } else if let Some((next, _)) =
@@ -527,8 +535,8 @@ struct Builder<'a> {
     last_tsc: u64,
     elements: u64,
     runs: u64,
-    /// The run's process execs later; with kernel tracing, the run can go
-    /// on through that exec into the new address space.
+    /// The next exec of the run's process, if any. With kernel tracing a run
+    /// can go on through the exec into the new address space.
     next_exec: Option<NextExec>,
     /// The run started inside a context switch (see `Running`): (next task,
     /// raw time by which it runs). A run that gets there without passing
@@ -790,5 +798,79 @@ impl<'a> Builder<'a> {
             },
             _ => End::Next,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IN: bool = false;
+    const OUT: bool = true;
+
+    /// Switch records on `cpu` as (perf time, task, out). As in perf's
+    /// cpu-wide records, a switch-out record names the task coming in.
+    fn on_cpu(cpu: i32, records: &[(u64, i32, bool)]) -> Switches {
+        Switches {
+            by_cpu: HashMap::from([(cpu, records.to_vec())]),
+        }
+    }
+
+    fn just(tid: i32) -> Option<Running> {
+        Some(Running {
+            tid,
+            switching_to: None,
+        })
+    }
+
+    #[test]
+    fn nothing_is_known_before_the_first_record_or_on_another_cpu() {
+        let s = on_cpu(0, &[(100, 7, IN)]);
+        assert_eq!(s.running(0, 99), None);
+        assert_eq!(s.running(1, 100), None);
+    }
+
+    #[test]
+    fn a_switch_in_record_starts_its_task() {
+        let s = on_cpu(0, &[(100, 7, IN), (200, 8, IN)]);
+        assert_eq!(s.running(0, 100), just(7));
+        assert_eq!(s.running(0, 199), just(7));
+        assert_eq!(s.running(0, 200), just(8));
+    }
+
+    #[test]
+    fn between_switch_out_and_switch_in_the_old_task_is_switching() {
+        let s = on_cpu(0, &[(100, 7, IN), (200, 8, OUT), (210, 8, IN)]);
+        assert_eq!(s.running(0, 199), just(7));
+        let switching = Some(Running {
+            tid: 7,
+            switching_to: Some((8, 210)),
+        });
+        assert_eq!(s.running(0, 200), switching);
+        assert_eq!(s.running(0, 209), switching);
+        assert_eq!(s.running(0, 210), just(8));
+    }
+
+    #[test]
+    fn the_idle_task_gets_an_id_per_cpu() {
+        let s = on_cpu(3, &[(100, 7, IN), (200, 0, OUT), (210, 0, IN)]);
+        let idle = IDLE_BASE - 3;
+        assert_eq!(
+            s.running(3, 205),
+            Some(Running {
+                tid: 7,
+                switching_to: Some((idle, 210)),
+            })
+        );
+        assert_eq!(s.running(3, 210), just(idle));
+    }
+
+    #[test]
+    fn next_names_the_task_of_the_first_later_record() {
+        let s = on_cpu(0, &[(100, 7, IN), (200, 8, OUT), (210, 8, IN)]);
+        assert_eq!(s.next(0, 50), Some(7));
+        assert_eq!(s.next(0, 100), Some(8));
+        assert_eq!(s.next(0, 210), None);
+        assert_eq!(s.next(1, 0), None);
     }
 }

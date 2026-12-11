@@ -18,13 +18,13 @@ for mode in user task system; do
   cc -O1 -g -fno-inline -fno-optimize-sibling-calls -pthread "$here/callgraph.c" -o "$out/$mode/callgraph"
   rm -rf "$out/$mode/rec"
   case $mode in
-    user) flags="" ;;
-    task) flags="--scope both" ;;
-    system) flags="--scope both -a" ;;
+    user) set -- ;;
+    task) set -- --scope both ;;
+    system) set -- --scope both -a ;;
   esac
-  flags="$flags${TRACEBOX:+ --tracebox $TRACEBOX}"
+  [ -n "$TRACEBOX" ] && set -- "$@" --tracebox "$TRACEBOX"
   # The program runs as the invoking user (record drops root for it).
-  "$pt" record -o "$out/$mode/rec" $flags -- "$out/$mode/callgraph" >/dev/null
+  "$pt" record -o "$out/$mode/rec" "$@" -- "$out/$mode/callgraph" >/dev/null
   chown -R "$user" "$out/$mode" "$pt"
 done
 echo "recorded to $out"

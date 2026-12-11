@@ -35,7 +35,7 @@ pub enum Loss {
     Truncated,
     /// Bytes missing between AUX chunks.
     Missing,
-    /// libipt decode error (negative pt_error_code).
+    /// libipt decode error (`pt_error_code`, made positive).
     Decode(i32),
 }
 
@@ -67,7 +67,8 @@ pub struct Code {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Element {
-    /// Raw TSC from the decoder, then boottime ns after `timing::assign`.
+    /// Raw TSC from the decoder, then boottime ns once timed (`Timer::finish`);
+    /// 0 when unknown.
     pub ts: u64,
     pub item: Item,
 }
@@ -95,7 +96,6 @@ pub trait Sink {
 }
 
 /// Interns call paths: node = (parent node, function). Node 0 is the root.
-#[derive(Default)]
 pub struct Trie {
     pub nodes: Vec<(u32, FuncKey)>,
     index: FastMap<(u32, FuncKey), u32>,
@@ -468,7 +468,7 @@ impl StackBuilder {
             self.replace_top(c, ts, trie, sink);
         } else if self
             .loss_depth
-            .is_some_and(|d| d > 0 && self.frames.len() > d.max(floor))
+            .is_some_and(|d| self.frames.len() > d.max(floor))
         {
             // Returned into a caller lost in the gap: it takes the top frame's place.
             self.stats.ret_into_lost += 1;
@@ -993,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_view_trap_resumes_in_place() {
+    fn traced_trap_is_not_out_of_view() {
         // A trap whose handler is not traced (VMEXIT/SMI): clean restart at ret.
         let (s, st) = run(&[
             code(0, f(0x100), 0x100, End::Syscall { ret: 0x102 }),
@@ -1060,7 +1060,7 @@ mod tests {
             .iter()
             .map(|s| (s.depth, s.self_ns, trie.path(s.node).len()))
             .collect();
-        // leaf: 5ns, inner r: 30-5=25... inner r spans 10..40 = 30, minus 5.
+        // The leaf runs 5ns; the inner frame spans 30ns, 5 of them in the leaf.
         assert_eq!(by_depth, vec![(2, 5, 3), (1, 25, 2), (0, 70, 1)]);
     }
 }

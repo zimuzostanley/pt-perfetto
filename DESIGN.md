@@ -33,8 +33,9 @@ With `-- CMD`, the command starts held at a barrier, perf attaches and enables
 PT, and only then is the command exec'd: tracing covers it from its first
 instruction. If anything fails before that, the command never runs.
 
-`decode` writes `OUT` (system trace + PT slices) and `OUT.pb.gz` (pprof: exact
-call counts and self/total time, from the unfiltered stream). `--min-dur`
+`decode` writes `OUT` (system trace + PT slices) and a pprof profile next to
+it, `OUT` with `.pftrace[.gz]` replaced by `.pb.gz` (exact call counts and
+self/total time, from the unfiltered stream). `--min-dur`
 (default 1us) drops shorter slices from the trace only.
 `verify` checks, per thread, that slice boundaries lie inside that thread's
 Running intervals and that user code's lie outside its syscalls (when
@@ -69,9 +70,10 @@ units -> decoder threads (-j) -> merge by time -> stack builders -> writer threa
 perf writes one AUX byte stream per cpu. Gaps between its chunks are lost data
 (`Lost(Missing)`), as is the end of a truncated AUX record (`Lost(Truncated)`).
 Each contiguous segment is cut into ~1 MiB units at PSB packets, where libipt
-can start decoding from scratch. Units decode on a thread pool, earliest
-first; at most 2 x threads units are decoded ahead of the consumer, which
-bounds memory, and the unit the consumer waits for always goes next.
+can start decoding from scratch. Units decode on a thread pool, earliest first
+(by the TSC of their first PSB); at most 2 x threads units are decoded ahead of
+the consumer, which bounds memory, and the unit the consumer waits for always
+goes next.
 
 Past its last packet a decoder keeps going through code that needs no packets
 (direct calls and jumps) up to the first branch that does. The next unit
@@ -128,8 +130,8 @@ end = Next | Call{ret} | Ret | Syscall{ret} | Interrupt{ret} | Iret
 
 `FuncKey = (binary, function start)`: a symbol start, or for code without
 symbols the address that entered it (such code spans the gap between the
-functions with symbols around it, e.g. a PLT stub). `.cold`/`.part.N` symbols map to their
-parent.
+functions with symbols around it, e.g. a PLT stub). `.cold`/`.part.N` symbols
+map to their parent.
 
 ### Timing
 
@@ -137,8 +139,8 @@ parent.
 time. Elements sharing a raw time are spread linearly by instruction count up
 to the next distinct raw time. After a restart the raw time is stale until the
 next timing packet; those elements take the first fresh time. tsc -> ns is a
-linear fit of `clock.txt` (BOOTTIME). Times are clamped non-decreasing per
-run; clamps are counted. No CYC packets: on trace_processor they caused 7x
+linear fit of `clock.txt` (BOOTTIME). Times are clamped non-decreasing within
+a unit; clamps are counted. No CYC packets: on trace_processor they caused 7x
 more internal overflows for no better timing.
 
 ### Call stacks
@@ -158,8 +160,8 @@ more internal overflows for no better timing.
 - Kernel entries (syscall, interrupt, exception) push a floor that returns
   never cross; `iret`/`sysret` closes the innermost, and any move from
   kernel to user code closes them all. An interrupt whose return address is
-  the innermost entry's was taken at its `iret`, which completed. Jumps between labels of the entry assembly
-  (`.entry.text`) stay in one frame.
+  the innermost entry's was taken at its `iret`, which completed. Jumps
+  between labels of the entry assembly (`.entry.text`) stay in one frame.
 - A task switched back in inside the kernel (per task: PT restarts in the
   scheduler; `-a`: at `__switch_to`) closes the switch-out path above
   `__schedule` at the pause, and is somewhere in the switch-in path, whose
@@ -174,15 +176,16 @@ more internal overflows for no better timing.
 
 One `TrackDescriptor` per thread with `ThreadDescriptor{pid,tid}` (per-cpu idle
 tasks: a named track) and a child track named like the thread for the slices,
-set as the sequence's default track (the system trace's syscall slices are on the thread
-track; kernel slices would interleave with them), interned
-`EventName`s, categories `user` / `kernel`, and an "Intel PT trace loss" track: one slice per
-stretch of time with lost data (on any thread; overlapping losses merged),
-from the last traced time before the gap to the first after it, named by
-cause (overflow, AUX buffer full, AUX data missing, decode error), with the
-threads and details in its args. Serialized `Trace` messages concatenate, so merge = system trace bytes
-+ PT packets. Gzip output is independent 4 MiB gzip members compressed in
-parallel (a valid gzip file). Written to `.tmp`, renamed on success.
+set as the sequence's default track (the system trace's syscall slices are on
+the thread track; kernel slices would interleave with them), interned
+`EventName`s, categories `user` / `kernel`, and an "Intel PT trace loss" track:
+one slice per stretch of time with lost data (on any thread; overlapping losses
+merged), from the last traced time before the gap to the first after it, named
+by cause (overflow, AUX buffer full, AUX data missing, decode error), with the
+threads and details in its args. Serialized `Trace` messages concatenate, so
+merge = system trace bytes + PT packets. Gzip output is independent 4 MiB gzip
+members compressed in parallel (a valid gzip file). Written to `.tmp`, renamed
+on success.
 
 Exit codes: 0 clean, 1 fatal, 2 usage, 3 written but suspicious (empty, decode
 errors, lost data, unattributed runs).

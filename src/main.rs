@@ -1,3 +1,6 @@
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+compile_error!("pt-perfetto needs Linux on x86-64 (Intel PT, perf, libipt)");
+
 mod addrspace;
 mod decode;
 mod ipt;
@@ -39,7 +42,8 @@ record   traces user code (default), kernel code or both, of the given tasks or,
          trace records syscalls unless kernel code is traced (which shows them);
          --syscalls overrides that.
 decode   writes OUT (default DIR/trace.pftrace.gz; gzipped if it ends in .gz) and a
-         pprof profile OUT.pb.gz with exact call counts and self time. --min-dur
+         pprof profile (OUT with .pftrace[.gz] replaced by .pb.gz) with exact call
+         counts and self time. --min-dur
          drops shorter slices from the trace, not the profile (default 1us; 0 keeps
          all). -j sets decoder threads (default: all cpus).
 verify   checks PT slices against sched_switch and (if recorded) syscalls.
@@ -114,7 +118,13 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
             "-o" => out = a.value(arg)?.into(),
             "-p" => target = Some(record::Target::Pids(a.value(arg)?.into())),
             "-t" => target = Some(record::Target::Tids(a.value(arg)?.into())),
-            "--duration" => duration = Some(a.number(arg)?),
+            "--duration" => {
+                let secs: f64 = a.number(arg)?;
+                if !(secs.is_finite() && secs > 0.0) {
+                    bail!("usage: --duration: want a positive number of seconds, got {secs}");
+                }
+                duration = Some(secs);
+            }
             "--aux" => aux = a.value(arg)?.into(),
             "--tracebox" => tracebox = Some(a.value(arg)?.into()),
             "--scope" => {
@@ -184,7 +194,8 @@ fn parse_duration(flag: &str, v: &str) -> Result<u64> {
     let n: u64 = num
         .parse()
         .map_err(|_| util::Error(format!("usage: {flag}: want a duration like 2us, got {v}")))?;
-    Ok(n * scale)
+    n.checked_mul(scale)
+        .ok_or_else(|| util::Error(format!("usage: {flag}: too large: {v}")))
 }
 
 fn parse_decode(args: &[String]) -> Result<DecodeOptions> {
@@ -442,8 +453,8 @@ impl Report<'_> {
             d.truncated,
             human_bytes(d.unsynced_bytes)
         );
-        eprintln!("decoded: {} instructions, {} blocks, {} elements, {} runs ({} attributed by switch time ({} of them started after __switch_to), {} switches in kernel code, {} unattributed, {} execs inside a run); {} overflows",
-            d.insns, d.blocks, d.elements, d.runs, d.attributed_by_time, d.after_switch, d.switches, d.unattributed_runs, d.execs_in_run, d.overflows);
+        eprintln!("decoded: {} instructions, {} blocks, {} elements, {} runs ({} attributed by switch time ({} of them started after __switch_to), {} switches in kernel code, {} unattributed, {} execs inside a run); {} overflows, {} blocks outside any mapping",
+            d.insns, d.blocks, d.elements, d.runs, d.attributed_by_time, d.after_switch, d.switches, d.unattributed_runs, d.execs_in_run, d.overflows, d.unresolved_ips);
         if !d.errors.is_empty() {
             let errs: Vec<String> = d
                 .errors
@@ -462,7 +473,7 @@ impl Report<'_> {
                 eprintln!("  {path}+{addr:#x}: {} x{n}", ipt::errstr(*code));
             }
         }
-        eprintln!("timing: {} stale after restart, {} unanchored groups, {} untimed streams, {} clamped (max {} ns)",
+        eprintln!("timing: {} stale after restart, {} unanchored groups, {} untimed runs, {} clamped (max {} ns)",
             t.stale, t.unanchored, t.untimed, t.clamped, t.max_clamp_ns);
         eprintln!("stacks: returns by address {} / by function {} / as jump {} / from signal handlers {}; callers adopted {}; tail calls {}; out-of-order times {}",
             s.ret_by_addr, s.ret_by_func, s.ret_as_jump, s.async_returns, s.callers_adopted, s.tail_calls, s.backward_ts);
@@ -520,8 +531,42 @@ impl Report<'_> {
             ));
         }
         if t.untimed > 0 {
-            p.push(format!("{} streams without timing", t.untimed));
+            p.push(format!("{} runs without timing", t.untimed));
         }
         p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        let ns = |v: &str| parse_duration("--min-dur", v).ok();
+        assert_eq!(ns("0"), Some(0));
+        assert_eq!(ns("500ns"), Some(500));
+        assert_eq!(ns("2us"), Some(2_000));
+        assert_eq!(ns("3ms"), Some(3_000_000));
+        assert_eq!(ns("1s"), Some(1_000_000_000));
+        for bad in [
+            "",
+            "5",
+            "us",
+            "1.5us",
+            "2h",
+            "-1us",
+            "99999999999999999999s",
+        ] {
+            assert_eq!(ns(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn profile_replaces_only_the_trace_extension() {
+        let profile = |t: &str| profile_path(Path::new(t));
+        assert_eq!(profile("d/trace.pftrace.gz"), Path::new("d/trace.pb.gz"));
+        assert_eq!(profile("d/a.1.pftrace"), Path::new("d/a.1.pb.gz"));
+        assert_eq!(profile("other"), Path::new("other.pb.gz"));
     }
 }

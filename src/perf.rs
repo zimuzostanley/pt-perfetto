@@ -22,6 +22,8 @@ const MISC_KERNEL: u16 = 1;
 const MISC_SWITCH_OUT: u16 = 1 << 13;
 const MISC_COMM_EXEC: u16 = 1 << 13;
 const MISC_MMAP_BUILD_ID: u16 = 1 << 14;
+/// A BUILD_ID header entry carries its build-id length (else it is 20 bytes).
+const MISC_BUILD_ID_SIZE: u16 = 1 << 15;
 
 pub const AUX_FLAG_TRUNCATED: u64 = 0x01;
 
@@ -39,7 +41,6 @@ pub struct Attr {
 /// Fields appended to every non-sample record when `sample_id_all` is set.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SampleId {
-    pub pid: i32,
     pub tid: i32,
     pub time: u64,
     pub cpu: u32,
@@ -240,7 +241,7 @@ impl PerfData {
                 }
                 _ => {
                     if let Some(event) = parse_event(kind, misc, body) {
-                        let id = layout.sample_id(body, kind);
+                        let id = layout.sample_id(body);
                         self.records.push(Record { id, event });
                     }
                 }
@@ -326,8 +327,8 @@ impl IdLayout {
     }
 
     /// Parses the trailer from the end of `body` (fields are in a fixed order).
-    fn sample_id(&self, body: &[u8], kind: u32) -> SampleId {
-        if kind == 9 || body.len() < 8 {
+    fn sample_id(&self, body: &[u8]) -> SampleId {
+        if body.len() < 8 {
             return SampleId::default();
         }
         let mut st = self.default_type;
@@ -341,7 +342,6 @@ impl IdLayout {
             &body[end..end + n.min(body.len() - end)]
         };
         let mut id = SampleId {
-            pid: -1,
             tid: -1,
             ..Default::default()
         };
@@ -362,7 +362,7 @@ impl IdLayout {
         }
         if st & SAMPLE_TID != 0 {
             let mut c = Cursor::new(take(8));
-            id.pid = c.u32() as i32;
+            c.u32(); // pid
             id.tid = c.u32() as i32;
         }
         id
@@ -395,7 +395,7 @@ fn parse_event(kind: u32, misc: u16, body: &[u8]) -> Option<Event> {
             if misc & MISC_MMAP_BUILD_ID != 0 {
                 let n = c.u8() as usize;
                 c.bytes(3);
-                build_id = c.bytes(20)[..n.min(20)].to_vec();
+                build_id = c.bytes(20).get(..n).unwrap_or_default().to_vec();
             } else {
                 c.bytes(8); // maj, min
                 inode = Some(c.u64());
@@ -500,7 +500,10 @@ fn parse_build_ids(sec: &[u8]) -> HashMap<String, Vec<u8>> {
         let mut c = Cursor::new(&sec[pos + 8..pos + size]);
         c.u32(); // pid
         let raw = c.bytes(24);
-        let len = if misc & (1 << 15) != 0 {
+        if raw.len() < 24 {
+            break;
+        }
+        let len = if misc & MISC_BUILD_ID_SIZE != 0 {
             raw[20] as usize
         } else {
             20
@@ -547,11 +550,10 @@ mod tests {
         body.extend(99u64.to_le_bytes());
         body.extend(3u32.to_le_bytes());
         body.extend(0u32.to_le_bytes());
-        let id = layout.sample_id(&body, 14);
+        let id = layout.sample_id(&body);
         assert_eq!(
             id,
             SampleId {
-                pid: 7,
                 tid: 8,
                 time: 99,
                 cpu: 3

@@ -6,7 +6,9 @@ use crate::util::{Context, Result};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -104,7 +106,7 @@ pub fn record(opts: &Options) -> Result<()> {
         let _ = writeln!(s, "{t} {n}");
         s
     });
-    fs::write(dir.join("clock.txt"), clock_txt)?;
+    write_file(&dir.join("clock.txt"), clock_txt)?;
     let mut meta = format!(
         "args: {}\nscope: {:?}\n",
         std::env::args().collect::<Vec<_>>().join(" "),
@@ -114,7 +116,7 @@ pub fn record(opts: &Options) -> Result<()> {
         meta += META_SYSTEM_WIDE;
         meta += "\n";
     }
-    fs::write(dir.join(META), meta)?;
+    write_file(&dir.join(META), meta)?;
     give_to_invoking_user(dir);
     result?;
     eprintln!(
@@ -183,21 +185,22 @@ fn run_perf(opts: &Options) -> Result<()> {
 /// Starts the workload stopped at a barrier, attaches perf, enables PT, and
 /// only then lets the workload exec, so tracing covers it from the first
 /// instruction.
-fn run_command(opts: &Options, mut perf: Command, cmd: &[String]) -> Result<()> {
+fn run_command(opts: &Options, perf: Command, cmd: &[String]) -> Result<()> {
     let (barrier_r, barrier_w) = pipe()?;
+    let barrier_fd = barrier_r.as_raw_fd();
     let (uid, gid) = invoking_user();
     // spawn() returns only after exec, so the waiting happens in a helper
     // (`__run-after`) that execs the real command once released.
     let mut workload = Command::new(std::env::current_exe()?);
     workload
         .arg("__run-after")
-        .arg(barrier_r.to_string())
+        .arg(barrier_fd.to_string())
         .arg("--")
         .args(cmd);
     unsafe {
         workload.pre_exec(move || {
             // Keep the read end across exec; the write end stays close-on-exec.
-            libc::fcntl(barrier_r, libc::F_SETFD, 0);
+            libc::fcntl(barrier_fd, libc::F_SETFD, 0);
             if libc::getuid() == 0
                 && uid != 0
                 && (libc::setgroups(0, std::ptr::null()) != 0
@@ -210,11 +213,48 @@ fn run_command(opts: &Options, mut perf: Command, cmd: &[String]) -> Result<()> 
         });
     }
     let mut child = workload.spawn().context(|| format!("run {}", cmd[0]))?;
-    unsafe { libc::close(barrier_r) };
+    drop(barrier_r);
 
+    let traced = start_perf(opts, perf, child.id());
+    // Release the workload only if tracing is on; closing the barrier without
+    // writing makes it exit instead of running untraced.
+    let mut barrier = fs::File::from(barrier_w);
+    if traced.is_ok() {
+        let _ = barrier.write_all(b"g");
+    }
+    drop(barrier);
+    let perf_child = match traced {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let _guard = IgnoreSigint::new();
+
+    if let Some(secs) = opts.duration {
+        if !wait_until(&mut child, Instant::now() + Duration::from_secs_f64(secs))? {
+            eprintln!(
+                "stopping tracing after {secs}s; {} (pid {}) keeps running",
+                cmd[0],
+                child.id()
+            );
+            return stop_perf(perf_child);
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        eprintln!("warning: {} exited with {status}", cmd[0]);
+    }
+    stop_perf(perf_child)
+}
+
+/// Starts perf (disabled, attached to `pid` unless system-wide) and enables
+/// it over a control fifo.
+fn start_perf(opts: &Options, mut perf: Command, pid: u32) -> Result<Child> {
     let ctl = opts.out.join("ctl.fifo");
     let ack = opts.out.join("ack.fifo");
-    let traced = (|| {
+    let started = (|| {
         for f in [&ctl, &ack] {
             let _ = fs::remove_file(f);
             let c = std::ffi::CString::new(f.as_os_str().as_encoded_bytes()).unwrap();
@@ -232,7 +272,7 @@ fn run_command(opts: &Options, mut perf: Command, cmd: &[String]) -> Result<()> 
             ack.display()
         ));
         if !opts.system_wide {
-            perf.args(["-p", &child.id().to_string()]);
+            perf.args(["-p", &pid.to_string()]);
         }
         let mut perf_child = perf.spawn().context(|| "run perf".to_string())?;
         if let Err(e) = enable(&mut perf_child, &ctl, &ack) {
@@ -244,46 +284,23 @@ fn run_command(opts: &Options, mut perf: Command, cmd: &[String]) -> Result<()> 
     })();
     let _ = fs::remove_file(&ctl);
     let _ = fs::remove_file(&ack);
-    // Release the workload only if tracing is on; closing the barrier without
-    // writing makes it exit instead of running untraced.
-    if traced.is_ok() {
-        unsafe { libc::write(barrier_w, b"g".as_ptr() as *const _, 1) };
-    }
-    unsafe { libc::close(barrier_w) };
-    let perf_child = match traced {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = child.wait();
-            return Err(e);
-        }
-    };
-    let _guard = IgnoreSigint::new();
+    started
+}
 
-    if let Some(secs) = opts.duration {
-        let deadline = Instant::now() + Duration::from_secs_f64(secs);
-        while Instant::now() < deadline && child.try_wait()?.is_none() {
-            std::thread::sleep(Duration::from_millis(20));
+/// Waits for `child` to exit until `deadline`; returns whether it exited.
+fn wait_until(child: &mut Child, deadline: Instant) -> Result<bool> {
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
         }
-        if child.try_wait()?.is_none() {
-            eprintln!(
-                "stopping tracing after {secs}s; {} (pid {}) keeps running",
-                cmd[0],
-                child.id()
-            );
-            return finish_perf(perf_child, Some(0.0));
-        }
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let status = child.wait()?;
-    if !status.success() {
-        eprintln!("warning: {} exited with {status}", cmd[0]);
-    }
-    finish_perf(perf_child, Some(0.0))
+    Ok(child.try_wait()?.is_some())
 }
 
 /// Sends perf "enable" over its control fifo and waits for the ack, failing
 /// (rather than blocking forever) if perf exits first.
 fn enable(perf: &mut Child, ctl: &Path, ack: &Path) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut alive = |what: &str| -> Result<()> {
         if let Some(status) = perf.try_wait()? {
@@ -324,19 +341,25 @@ fn enable(perf: &mut Child, ctl: &Path, ack: &Path) -> Result<()> {
     }
 }
 
+/// Stops perf with SIGINT and waits for it to write out the recording.
+fn stop_perf(perf: Child) -> Result<()> {
+    unsafe { libc::kill(perf.id() as i32, libc::SIGINT) };
+    finish_perf(perf, None)
+}
+
 /// Waits for perf, stopping it with SIGINT after `duration` seconds if given.
 fn finish_perf(mut perf: Child, duration: Option<f64>) -> Result<()> {
     if let Some(secs) = duration {
-        let deadline = Instant::now() + Duration::from_secs_f64(secs);
-        while Instant::now() < deadline && perf.try_wait()?.is_none() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_until(&mut perf, Instant::now() + Duration::from_secs_f64(secs))?;
         unsafe { libc::kill(perf.id() as i32, libc::SIGINT) };
     }
     let status = perf.wait()?;
-    // We stop perf with SIGINT; it may report that as its exit status.
-    use std::os::unix::process::ExitStatusExt;
-    if !status.success() && status.code() != Some(130) && status.signal() != Some(libc::SIGINT) {
+    // We stop perf with SIGINT; it may report that as its exit status
+    // (128 + SIGINT) or as the signal.
+    if !status.success()
+        && status.code() != Some(128 + libc::SIGINT)
+        && status.signal() != Some(libc::SIGINT)
+    {
         bail!("perf record failed: {status}");
     }
     Ok(())
@@ -448,8 +471,9 @@ data_sources {{
 
 fn start_tracebox(tracebox: &Path, dir: &Path, syscalls: bool) -> Result<Child> {
     let cfg = dir.join("perfetto.cfg");
-    fs::write(&cfg, perfetto_config(syscalls))?;
-    let log = fs::File::create(dir.join("tracebox.log"))?;
+    write_file(&cfg, perfetto_config(syscalls))?;
+    let log_path = dir.join("tracebox.log");
+    let log = fs::File::create(&log_path).context(|| format!("create {}", log_path.display()))?;
     let child = Command::new(tracebox)
         .arg("--txt")
         .arg("-c")
@@ -504,7 +528,9 @@ pub fn sample_clock() -> Vec<(u64, u64)> {
             unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
             let t1 = unsafe { core::arch::x86_64::_rdtsc() };
             let ns = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
-            (t1 - t0, t0 + (t1 - t0) / 2, ns)
+            // Wraps (and so sorts last) if the thread migrated in between.
+            let width = t1.wrapping_sub(t0);
+            (width, t0.wrapping_add(width / 2), ns)
         })
         .collect();
     samples.sort_unstable();
@@ -517,7 +543,7 @@ pub fn sample_clock() -> Vec<(u64, u64)> {
 
 /// Copies this process's vdso image; it is the same for every process.
 fn dump_vdso(out: &Path) -> Result<()> {
-    let maps = fs::read_to_string("/proc/self/maps")?;
+    let maps = fs::read_to_string("/proc/self/maps").context(|| "read /proc/self/maps".into())?;
     let Some(line) = maps.lines().find(|l| l.ends_with("[vdso]")) else {
         return Ok(());
     };
@@ -528,7 +554,7 @@ fn dump_vdso(out: &Path) -> Result<()> {
         u64::from_str_radix(hi, 16).unwrap_or(0),
     );
     let bytes = unsafe { std::slice::from_raw_parts(lo as *const u8, (hi - lo) as usize) };
-    fs::write(out, bytes)?;
+    write_file(out, bytes)?;
     Ok(())
 }
 
@@ -555,12 +581,17 @@ pub fn run_after(args: &[String]) -> Result<()> {
     bail!("exec {}: {err}", cmd[0]);
 }
 
-fn pipe() -> Result<(i32, i32)> {
+fn write_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    fs::write(path, contents).context(|| format!("write {}", path.display()))
+}
+
+/// A close-on-exec pipe: (read end, write end).
+fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         bail!("pipe: {}", std::io::Error::last_os_error());
     }
-    Ok((fds[0], fds[1]))
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 /// The user behind sudo, or ourselves.
