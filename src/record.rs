@@ -26,9 +26,11 @@ pub struct Options {
     pub tracebox: Option<PathBuf>,
 }
 
-/// PT config: cycle-accurate timing, MTC + TSC packets, and no return
-/// compression (which permanently desyncs the return stack after any gap).
-const PT_EVENT: &str = "intel_pt/cyc=1,cyc_thresh=4,mtc=1,mtc_period=3,tsc=1,noretcomp=1/u";
+/// PT config: MTC + TSC timing, and no return compression (which permanently
+/// desyncs the return stack after any gap). No CYC packets: on trace_processor
+/// workloads they caused 7x more overflows (97 vs 13) for no better timing,
+/// as decode interpolates between MTCs by instruction count.
+const PT_EVENT: &str = "intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/u";
 
 pub fn record(opts: &Options) -> Result<()> {
     preflight()?;

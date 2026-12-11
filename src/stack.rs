@@ -149,6 +149,8 @@ pub struct Stats {
     pub out_of_view_traps: u64,
     pub iret_mismatch: u64,
     pub losses: u64,
+    /// Returns into callers whose frames were lost in a data loss.
+    pub ret_into_lost: u64,
 }
 
 impl Stats {
@@ -164,6 +166,7 @@ impl Stats {
         self.out_of_view_traps += o.out_of_view_traps;
         self.iret_mismatch += o.iret_mismatch;
         self.losses += o.losses;
+        self.ret_into_lost += o.ret_into_lost;
     }
 }
 
@@ -180,6 +183,9 @@ pub struct StackBuilder {
     /// Begin time and total duration of bottom frames closed while the bottom
     /// was unknown; a caller adopted later spans them.
     orphans: Option<(u64, u64)>,
+    /// Stack depth at the last data loss, while frames above it may be
+    /// missing callers (we saw neither their calls nor returns).
+    loss_depth: Option<usize>,
     last_ts: u64,
     pub stats: Stats,
 }
@@ -194,6 +200,7 @@ impl StackBuilder {
             resumed: false,
             bottom_known: false,
             orphans: None,
+            loss_depth: None,
             last_ts: 0,
             stats: Stats::default(),
         }
@@ -211,13 +218,19 @@ impl StackBuilder {
             Item::Resume => self.resumed = true,
             Item::Pause => {}
             Item::Lost(loss) => {
+                // The frames below the gap are most likely still there: keep
+                // them and resume as after a clean restart. If they returned
+                // during the gap, the next return into one of their callers
+                // closes them (late by at most that long). Kernel state is not
+                // kept: exception frames are dropped.
                 sink.loss(self.tid, ts, loss);
-                self.close_from(0, self.last_ts, sink);
+                if let Some(ex) = self.exceptions.first() {
+                    self.close_from(ex.floor, self.last_ts, sink);
+                }
                 self.exceptions.clear();
                 self.pending = End::Next;
-                self.resumed = false;
-                self.bottom_known = false;
-                self.orphans = None;
+                self.resumed = true;
+                self.loss_depth = Some(self.frames.len());
                 self.stats.losses += 1;
             }
         }
@@ -298,6 +311,10 @@ impl StackBuilder {
             // Returned past frames without matching addresses: longjmp, unwinding.
             self.close_from(j + 1, ts, sink);
             self.stats.ret_by_func += 1;
+        } else if self.loss_depth.is_some_and(|d| self.frames.len() > d.max(floor)) {
+            // Returned into a caller lost in the gap: it takes the top frame's place.
+            self.stats.ret_into_lost += 1;
+            self.continue_or_jump(c, ts, trie, sink);
         } else if !self.bottom_known && floor == 0 {
             self.adopt_caller(c, ts, trie, sink);
         } else {
@@ -312,6 +329,7 @@ impl StackBuilder {
     /// spanning everything closed at the bottom so far.
     fn adopt_caller(&mut self, c: &Code, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
         self.close_from(0, ts, sink);
+        self.loss_depth = None;
         // 1 ns before its first child, so it sorts first at equal timestamps;
         // its true start is before tracing began anyway.
         let (begin, child_ns) = self.orphans.map_or((ts, 0), |(b, ns)| (b.saturating_sub(1), ns));
@@ -597,19 +615,44 @@ mod tests {
     }
 
     #[test]
-    fn loss_closes_stack_and_forgets_bottom() {
+    fn loss_keeps_stack_and_reconnects() {
+        // main -> a -> b; data lost while b called x, which called c. We resume
+        // in c, return into x (never seen), then into b, then a.
+        let (s, st) = run(
+            &[
+                code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+                code(1, f(0x200), 0x200, End::Call { ret: 0x205 }),
+                code(2, f(0x300), 0x300, End::Next),
+                at(3, Item::Lost(Loss::Overflow)),
+                code(10, f(0x500), 0x500, End::Ret),
+                code(11, f(0x600), 0x610, End::Ret),
+                code(12, f(0x300), 0x310, End::Ret),
+                code(13, f(0x200), 0x205, End::Next),
+            ],
+            false,
+        );
+        assert_eq!(
+            s,
+            vec![(0x100, 0, 13, 0), (0x200, 1, 13, 1), (0x300, 2, 13, 2), (0x500, 10, 11, 3), (0x600, 11, 12, 3)]
+        );
+        assert_eq!((st.losses, st.ret_into_lost, st.ret_by_func, st.ret_by_addr, st.callers_adopted), (1, 1, 1, 1, 0));
+    }
+
+    #[test]
+    fn loss_spanning_returns_closes_frames_at_resume() {
+        // main -> a; a returned during the gap and we resume in main: a ends
+        // at the resume, the earliest time we know it was gone.
         let (s, st) = run(
             &[
                 code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
                 code(1, f(0x200), 0x200, End::Next),
                 at(2, Item::Lost(Loss::Overflow)),
-                code(10, f(0x300), 0x300, End::Ret),
-                code(11, f(0x400), 0x405, End::Next),
+                code(10, f(0x100), 0x140, End::Next),
             ],
-            true,
+            false,
         );
-        assert_eq!(s, vec![(0x100, 0, 1, 0), (0x200, 1, 1, 1), (0x400, 9, 11, 0), (0x300, 10, 11, 0)]);
-        assert_eq!((st.losses, st.callers_adopted), (1, 1));
+        assert_eq!(s, vec![(0x100, 0, 10, 0), (0x200, 1, 10, 1)]);
+        assert_eq!((st.losses, st.resumed_deeper), (1, 1));
     }
 
     #[test]

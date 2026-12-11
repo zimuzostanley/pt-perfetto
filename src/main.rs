@@ -175,6 +175,17 @@ fn run_decode(o: &DecodeOptions) -> Result<u8> {
     let perf = perf::PerfData::open(&o.dir.join("pt.data"))?;
     let clock = timing::Clock::load(&o.dir.join("clock.txt"))?;
     let space = AddrSpace::build(&perf, &o.dir);
+    // A rebuilt workload cannot be decoded. Our own launcher only runs until
+    // it execs the workload, so a rebuilt pt-perfetto does not matter.
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).map(|p| p.display().to_string());
+    let changed: Vec<&String> = space
+        .problems
+        .iter()
+        .filter(|p| p.contains("changed since recording") && !me.as_ref().is_some_and(|me| p.starts_with(me.as_str())))
+        .collect();
+    if !changed.is_empty() {
+        bail!("cannot decode: {}", changed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "));
+    }
     let Some(time_conv) = perf.time_conv else { bail!("pt.data has no TIME_CONV record (perf too old?)") };
     let switches = decode::Switches::new(&perf);
     let cx = decode::Context {
@@ -307,8 +318,8 @@ impl Report<'_> {
             t.stale, t.unanchored, t.untimed, t.clamped, t.max_clamp_ns);
         eprintln!("stacks: returns by address {} / by function {} / as jump {}; callers adopted {}; tail calls {}",
             s.ret_by_addr, s.ret_by_func, s.ret_as_jump, s.callers_adopted, s.tail_calls);
-        eprintln!("restarts: resumed in place {}, deeper {}, elsewhere {}; out-of-view traps {}; losses {}",
-            s.resumed_in_place, s.resumed_deeper, s.resumed_elsewhere, s.out_of_view_traps, s.losses);
+        eprintln!("restarts: resumed in place {}, deeper {}, elsewhere {}; out-of-view traps {}; losses {} (returns into lost callers {})",
+            s.resumed_in_place, s.resumed_deeper, s.resumed_elsewhere, s.out_of_view_traps, s.losses, s.ret_into_lost);
         eprintln!("slices: {} written, {} shorter than --min-dur dropped", self.slices, self.dropped_short);
         let unsymbolized: Vec<&str> =
             self.space.binaries.iter().filter(|b| b.data.is_some() && b.symbols.is_empty()).map(|b| short_path(&b.path)).collect();

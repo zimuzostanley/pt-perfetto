@@ -18,7 +18,7 @@ pt-perfetto verify OUT.pftrace.gz
 
 | file             | content                                                              |
 |------------------|----------------------------------------------------------------------|
-| `pt.data`        | `perf record -e intel_pt/cyc=1,mtc=1,tsc=1,noretcomp=1/u`, per task  |
+| `pt.data`        | `perf record -e intel_pt/cyc=0,mtc=1,tsc=1,noretcomp=1/u`, per cpu   |
 | `system.pftrace` | Perfetto: sched switch/waking, thread state, syscalls, irq, cpufreq, idle, rss_stat, process memory |
 | `clock.txt`      | (tsc, boottime_ns) pairs sampled before and after recording         |
 | `vdso.so`        | this kernel's vdso image                                             |
