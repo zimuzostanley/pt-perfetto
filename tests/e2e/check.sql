@@ -36,6 +36,11 @@ select 'bad rounds', count(*) from (
 where m != 2 or rc != 2 or rd != 42 or ld != 42 or nested != 0
 having count(*) > 0
 union all
-select 'trace loss markers', count(*) from slice
-where track_id in (select id from track where name = 'Intel PT trace loss')
+-- Data lost on the program's threads (with -a, other processes may lose
+-- some, e.g. in JIT code, which cannot be decoded).
+select 'trace loss markers', count(*) from slice s
+join track t on s.track_id = t.id
+join args a on a.arg_set_id = s.arg_set_id and a.key = 'debug.threads'
+where t.name = 'Intel PT trace loss'
+  and exists (select 1 from workers w where ', ' || a.string_value || ', ' glob '*, ' || w.tid || ', *')
 having count(*) > 0;

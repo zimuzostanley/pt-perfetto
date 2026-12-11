@@ -465,16 +465,9 @@ impl<'a> Worker<'a> {
                 });
             }
             ipt::ev::ASYNC_BRANCH => {
-                // The interrupted element ends here, whether or not it was flushed.
                 let (from, _to) = ev.async_branch();
                 out.flush();
-                if let Some(Element {
-                    item: Item::Code(c),
-                    ..
-                }) = out.run.last_mut()
-                {
-                    c.end = End::Interrupt { ret: from };
-                }
+                out.interrupted(from, stats);
             }
             ipt::ev::PAGING | ipt::ev::ASYNC_PAGING => {
                 let now = self.cx.time_conv.tsc_to_ns(out.last_tsc);
@@ -651,6 +644,42 @@ impl<'a> Builder<'a> {
         self.push(Element {
             ts,
             item: Item::Lost(loss),
+        });
+    }
+
+    /// An interrupt or exception was taken at `at`: the last element ends
+    /// there. libipt ends a block with a call or return only once it has
+    /// executed, so after one the interrupt came at its destination (e.g. a
+    /// page fault on the first instruction of the called function). That
+    /// function was entered, or returned into, and is what was interrupted.
+    fn interrupted(&mut self, at: u64, stats: &mut Stats) {
+        let Some(Element {
+            ts,
+            item: Item::Code(c),
+        }) = self.run.last_mut()
+        else {
+            return;
+        };
+        if !matches!(c.end, End::Call { .. } | End::Ret) {
+            c.end = End::Interrupt { ret: at };
+            return;
+        }
+        let ts = if self.last_tsc != 0 {
+            self.last_tsc
+        } else {
+            *ts
+        };
+        let (func, entry, _) = self.resolve(at, stats);
+        self.push(Element {
+            ts,
+            item: Item::Code(Code {
+                func,
+                entry,
+                ip: at,
+                ninsn: 0,
+                end: End::Interrupt { ret: at },
+                kernel: crate::addrspace::is_kernel(at),
+            }),
         });
     }
 

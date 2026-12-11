@@ -213,6 +213,9 @@ pub struct StackBuilder {
     /// Begin time and total duration of bottom frames closed while the bottom
     /// was unknown; a caller adopted later spans them.
     orphans: Option<(u64, u64)>,
+    /// We saw the program start (at an exec), so it has no callers from
+    /// before tracing.
+    seen_start: bool,
     /// Stack depth at the last data loss, while frames above it may be
     /// missing callers (we saw neither their calls nor returns).
     loss_depth: Option<usize>,
@@ -252,6 +255,7 @@ impl StackBuilder {
             pending: End::Next,
             resumed: false,
             orphans: None,
+            seen_start: false,
             loss_depth: None,
             lost: None,
             last_ts: 0,
@@ -327,6 +331,7 @@ impl StackBuilder {
             // old program's stack (and the exec syscall) is gone.
             self.exec_pending = false;
             self.close_from(0, self.last_ts, sink);
+            self.seen_start = true;
             self.exceptions.clear();
             self.pending = End::Next;
             self.resumed = false;
@@ -483,16 +488,18 @@ impl StackBuilder {
     }
 
     /// We returned out of the bottom frame into a caller we never saw being
-    /// called (tracing started below it). It becomes the new bottom frame,
-    /// spanning everything closed at the bottom so far.
+    /// called. If tracing started below it, it becomes the new bottom frame,
+    /// spanning everything closed at the bottom so far. If we saw the program
+    /// start, its call was lost in a gap: it starts now.
     fn adopt_caller(&mut self, c: &Code, ts: u64, trie: &mut Trie, sink: &mut dyn Sink) {
         self.close_from(0, ts, sink);
         self.loss_depth = None;
         // 1 ns before its first child, so it sorts first at equal timestamps;
         // its true start is before tracing began anyway.
-        let (begin, child_ns) = self
-            .orphans
-            .map_or((ts, 0), |(b, ns)| (b.saturating_sub(1), ns));
+        let (begin, child_ns) = match self.orphans {
+            Some((b, ns)) if !self.seen_start => (b.saturating_sub(1), ns),
+            _ => (ts, 0),
+        };
         let func = c.func.unwrap_or(c.entry);
         let node = trie.child(0, func);
         self.frames.push(Frame {
@@ -909,6 +916,50 @@ mod tests {
             ),
             (1, 1, 1, 1, 0)
         );
+    }
+
+    #[test]
+    fn caller_adopted_after_exec_starts_when_seen() {
+        // The old program makes the exec syscall. The new program starts in
+        // `_start` (0x900) and, after data lost there, returns out of its
+        // bottom frame into a caller never seen being called. We saw the
+        // program start, so that caller is not older than it: it starts when
+        // seen, and nothing overlaps the old program.
+        let mut b = StackBuilder::new(1, Kernel::default()).with_execs(vec![5]);
+        let (mut trie, mut sink) = (Trie::new(), Collect::default());
+        for e in [
+            code(1, f(0x100), 0x100, End::Syscall { ret: 0x105 }),
+            code(5, k(0x1000), 0x1000, End::Next),
+            code(5, f(0x900), 0x900, End::Ret),
+            code(7, f(0xb00), 0xb10, End::Next),
+        ] {
+            b.push(&e, &mut trie, &mut sink);
+        }
+        b.finish(&mut sink);
+        let span = |a| {
+            let s = sink.slices.iter().find(|s| s.func == f(a)).unwrap();
+            (s.begin, s.end, s.depth)
+        };
+        assert_eq!(b.stats.callers_adopted, 1);
+        assert_eq!(
+            (span(0x100), span(0x900), span(0xb00)),
+            ((1, 5, 0), (5, 7, 0), (7, 7, 0))
+        );
+    }
+
+    #[test]
+    fn page_fault_on_a_callees_first_instruction_keeps_the_call() {
+        // main calls f, whose first instruction faults: decode emits the call,
+        // then f's first instruction (no instructions run) interrupted.
+        let (s, _) = run(&[
+            code(0, f(0x100), 0x100, End::Call { ret: 0x105 }),
+            code(1, f(0x200), 0x200, End::Interrupt { ret: 0x200 }),
+            code(2, k(0x1000), 0x1000, End::Iret),
+            code(3, f(0x200), 0x200, End::Ret),
+            code(4, f(0x100), 0x105, End::Next),
+        ]);
+        let f_slice = s.iter().find(|x| x.0 == 0x200).unwrap();
+        assert_eq!((f_slice.1, f_slice.2, f_slice.3), (1, 4, 1));
     }
 
     #[test]

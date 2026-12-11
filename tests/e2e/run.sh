@@ -37,18 +37,24 @@ if [ "$(wc -l <"$out/check.txt")" -gt 1 ]; then
   echo "FAIL ($out)"
   exit 1
 fi
-# Units cut at every PSB must give the same slices as the default units:
-# the same functions at the same depths in the same order. Times may differ
-# by a timing-packet interval: at the end of a unit, a block's time is the
-# last MTC (every ~0.3us with mtc_period=3), not the next PSB's TSC.
+# Units cut at every PSB must give the same call slices as the default
+# units: the same functions, each under the same parent. Times may differ by
+# a timing-packet interval: at the end of a unit, a block's time is the last
+# MTC (every ~0.3us with mtc_period=3), not the next PSB's TSC. (So slices
+# tied at one time may come out in another order: nesting is compared, not
+# order. Order across cpus is checked by check.sql.) Only callgraph's threads
+# are compared: with -a, other processes may run code that cannot be decoded
+# (JIT), and where the decoder resyncs after that depends on the cuts.
 PT_PERFETTO_UNIT_BYTES=1 "$pt" decode "$out/rec" --min-dur 0 -o "$out/small-units.pftrace" 2>/dev/null || [ $? -eq 3 ]
-order="order by s.track_id, s.ts, s.depth"
+calls="from slice s join thread_track tt on s.track_id = tt.id join thread using (utid)
+  join process using (upid) where process.name glob '*callgraph'"
 for t in default:rec/trace.pftrace.gz small-units:small-units.pftrace; do
   "$tp" -q /dev/stdin "$out/${t#*:}" >"$out/${t%%:*}.shape" 2>/dev/null <<SQL
-select s.track_id, s.depth, s.name from slice s $order;
+select s.track_id, s.depth, s.name, (select p.name from slice p where p.id = s.parent_id) parent
+$calls order by 1, 2, 3, 4;
 SQL
   "$tp" -q /dev/stdin "$out/${t#*:}" >"$out/${t%%:*}.times" 2>/dev/null <<SQL
-select s.ts, s.dur from slice s $order;
+select s.ts, s.dur $calls order by s.track_id, s.ts, s.depth;
 SQL
 done
 if ! cmp -s "$out/default.shape" "$out/small-units.shape"; then

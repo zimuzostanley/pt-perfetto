@@ -153,10 +153,16 @@ more internal overflows for no better timing.
   else pushes an asynchronous frame (a signal handler).
 - An unmatched RET out of an asynchronous frame is the handler returning into
   the sigreturn trampoline, which replaces it until the interrupted code
-  resumes. An unmatched RET out of the bottom frame adopts the caller (tracing
-  started below it); the caller spans everything closed at the bottom so far.
+  resumes. An unmatched RET out of the bottom frame adopts the caller. If tracing
+  started below it, the caller spans everything closed at the bottom so far;
+  if we saw the program start (an exec), its call was lost in a gap and it
+  starts when seen.
 - A call into the middle of the calling function is a jump (the kernel's
   return-stack-buffer stuffing; `call 1f; 1: pop`).
+- libipt ends a block with a call or return only once it has executed, so
+  an interrupt right after one (e.g. a page fault on the first instruction
+  of the called function) was taken at its destination: the call or return
+  is kept, and the interrupt is attributed to the destination.
 - Kernel entries (syscall, interrupt, exception) push a floor that returns
   never cross; `iret`/`sysret` closes the innermost, and any move from
   kernel to user code closes them all. An interrupt whose return address is
