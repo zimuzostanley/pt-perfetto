@@ -172,8 +172,8 @@ more internal overflows for no better timing.
 ### Output
 
 One `TrackDescriptor` per thread with `ThreadDescriptor{pid,tid}` (per-cpu idle
-tasks: a named track) and an "Intel PT" child track for the slices, set as the
-sequence's default track (the system trace's syscall slices are on the thread
+tasks: a named track) and a child track named like the thread for the slices,
+set as the sequence's default track (the system trace's syscall slices are on the thread
 track; kernel slices would interleave with them), interned
 `EventName`s, categories `user` / `kernel`, and an "Intel PT trace loss" track. Serialized `Trace` messages concatenate, so merge = system trace bytes
 + PT packets. Gzip output is independent 4 MiB gzip members compressed in

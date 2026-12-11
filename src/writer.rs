@@ -157,19 +157,19 @@ impl<'a> TraceWriter<'a> {
             let thread_uuid = THREAD_UUID_BASE | tid as u32 as u64;
             let uuid = PT_TRACK_UUID_BASE | tid as u32 as u64;
             let pid = self.space.pid_of(tid);
-            let name = self
-                .space
-                .thread_names
-                .get(&tid)
-                .cloned()
-                .unwrap_or_default();
+            let name = if tid <= crate::decode::IDLE_BASE {
+                // Per-cpu idle task (tid 0 everywhere): its own track.
+                format!("swapper/{}", crate::decode::IDLE_BASE - tid)
+            } else {
+                let name = self.space.thread_names.get(&tid);
+                name.cloned().unwrap_or_else(|| tid.to_string())
+            };
             self.packet(seq, |p| {
                 p.uint(13, SEQ_INCREMENTAL_STATE_CLEARED);
                 p.message(60, |t| {
                     t.uint(1, thread_uuid);
                     if tid <= crate::decode::IDLE_BASE {
-                        // Per-cpu idle task (tid 0 everywhere): its own track.
-                        t.str(2, &format!("swapper/{}", crate::decode::IDLE_BASE - tid));
+                        t.str(2, &name);
                     } else {
                         t.message(4, |th| {
                             th.int(1, pid as i64).int(2, tid as i64).str(5, &name);
@@ -177,12 +177,12 @@ impl<'a> TraceWriter<'a> {
                     }
                 });
             });
-            // The slices go on a child track: the system trace puts the
-            // thread's syscalls on the thread track itself, and kernel slices
-            // interleaved with those would not nest.
+            // The slices go on a child track named like the thread: the system
+            // trace puts the thread's syscalls on the thread track itself, and
+            // kernel slices interleaved with those would not nest.
             self.packet(seq, |p| {
                 p.message(60, |t| {
-                    t.uint(1, uuid).str(2, "Intel PT").uint(5, thread_uuid);
+                    t.uint(1, uuid).str(2, &name).uint(5, thread_uuid);
                 });
                 p.message(59, |defaults| {
                     defaults.message(11, |te| {
