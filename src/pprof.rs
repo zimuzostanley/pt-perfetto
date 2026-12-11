@@ -28,7 +28,7 @@ impl Sink for ProfileSink {
         self.nodes[i].1 += s.self_ns;
     }
 
-    fn loss(&mut self, _tid: i32, _ts: u64, _loss: Loss) {}
+    fn loss(&mut self, _tid: i32, _begin: u64, _end: u64, _loss: Loss) {}
 }
 
 #[derive(Default)]

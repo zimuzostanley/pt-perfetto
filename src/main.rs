@@ -260,8 +260,8 @@ impl Sink for Sinks {
         self.send(writer::Event::Slice(*s));
         self.profile.slice(s);
     }
-    fn loss(&mut self, tid: i32, ts: u64, loss: Loss) {
-        self.send(writer::Event::Loss(tid, ts, loss));
+    fn loss(&mut self, tid: i32, begin: u64, end: u64, loss: Loss) {
+        self.send(writer::Event::Loss(tid, begin, end, loss));
     }
 }
 

@@ -89,7 +89,9 @@ pub struct Slice {
 pub trait Sink {
     fn begin(&mut self, tid: i32, func: FuncKey, ts: u64);
     fn slice(&mut self, s: &Slice);
-    fn loss(&mut self, tid: i32, ts: u64, loss: Loss);
+    /// Data was lost between `begin` (the last traced time before the gap)
+    /// and `end` (the first after it).
+    fn loss(&mut self, tid: i32, begin: u64, end: u64, loss: Loss);
 }
 
 /// Interns call paths: node = (parent node, function). Node 0 is the root.
@@ -214,6 +216,8 @@ pub struct StackBuilder {
     /// Stack depth at the last data loss, while frames above it may be
     /// missing callers (we saw neither their calls nor returns).
     loss_depth: Option<usize>,
+    /// Data lost since the last code: (last traced time before it, cause).
+    lost: Option<(u64, Loss)>,
     last_ts: u64,
     /// Time of the last code element (before any pause).
     last_code_ts: u64,
@@ -249,6 +253,7 @@ impl StackBuilder {
             resumed: false,
             orphans: None,
             loss_depth: None,
+            lost: None,
             last_ts: 0,
             stats: Stats::default(),
         }
@@ -272,6 +277,9 @@ impl StackBuilder {
         }
         match e.item {
             Item::Code(c) => {
+                if let Some((begin, loss)) = self.lost.take() {
+                    sink.loss(self.tid, begin, ts, loss);
+                }
                 self.code(&c, ts, trie, sink);
                 self.last_code_ts = ts;
             }
@@ -283,7 +291,11 @@ impl StackBuilder {
                 // during the gap, the next return into one of their callers
                 // closes them (late by at most that long). Kernel state is not
                 // kept: exception frames are dropped.
-                sink.loss(self.tid, ts, loss);
+                // The gap runs from the last traced time to the next code.
+                if self.lost.is_none() {
+                    let begin = if self.last_ts == 0 { ts } else { self.last_ts };
+                    self.lost = Some((begin, loss));
+                }
                 if let Some(ex) = self.exceptions.first() {
                     self.close_from(ex.floor, self.last_ts, sink);
                 }
@@ -299,6 +311,9 @@ impl StackBuilder {
 
     /// Closes every open frame at the last seen time.
     pub fn finish(&mut self, sink: &mut dyn Sink) {
+        if let Some((begin, loss)) = self.lost.take() {
+            sink.loss(self.tid, begin, self.last_ts, loss);
+        }
         self.close_from(0, self.last_ts, sink);
     }
 
@@ -662,7 +677,7 @@ mod tests {
     #[derive(Default)]
     struct Collect {
         slices: Vec<Slice>,
-        losses: Vec<(u64, Loss)>,
+        losses: Vec<(u64, u64, Loss)>,
     }
 
     impl Sink for Collect {
@@ -670,8 +685,8 @@ mod tests {
         fn slice(&mut self, s: &Slice) {
             self.slices.push(*s);
         }
-        fn loss(&mut self, _tid: i32, ts: u64, loss: Loss) {
-            self.losses.push((ts, loss));
+        fn loss(&mut self, _tid: i32, begin: u64, end: u64, loss: Loss) {
+            self.losses.push((begin, end, loss));
         }
     }
 
@@ -894,6 +909,23 @@ mod tests {
             ),
             (1, 1, 1, 1, 0)
         );
+    }
+
+    #[test]
+    fn loss_spans_the_gap() {
+        // Two losses in a row are one gap: from the last code (2) to the next (10).
+        let mut b = StackBuilder::new(1, Kernel::default());
+        let (mut trie, mut sink) = (Trie::new(), Collect::default());
+        for e in [
+            code(2, f(0x100), 0x100, End::Next),
+            at(3, Item::Lost(Loss::Overflow)),
+            at(5, Item::Lost(Loss::Decode(-1))),
+            code(10, f(0x100), 0x110, End::Next),
+        ] {
+            b.push(&e, &mut trie, &mut sink);
+        }
+        b.finish(&mut sink);
+        assert_eq!(sink.losses, vec![(2, 10, Loss::Overflow)]);
     }
 
     #[test]

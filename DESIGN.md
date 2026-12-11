@@ -176,7 +176,11 @@ One `TrackDescriptor` per thread with `ThreadDescriptor{pid,tid}` (per-cpu idle
 tasks: a named track) and a child track named like the thread for the slices,
 set as the sequence's default track (the system trace's syscall slices are on the thread
 track; kernel slices would interleave with them), interned
-`EventName`s, categories `user` / `kernel`, and an "Intel PT trace loss" track. Serialized `Trace` messages concatenate, so merge = system trace bytes
+`EventName`s, categories `user` / `kernel`, and an "Intel PT trace loss" track: one slice per
+stretch of time with lost data (on any thread; overlapping losses merged),
+from the last traced time before the gap to the first after it, named by
+cause (overflow, AUX buffer full, AUX data missing, decode error), with the
+threads and details in its args. Serialized `Trace` messages concatenate, so merge = system trace bytes
 + PT packets. Gzip output is independent 4 MiB gzip members compressed in
 parallel (a valid gzip file). Written to `.tmp`, renamed on success.
 

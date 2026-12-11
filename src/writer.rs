@@ -17,7 +17,6 @@ const SEQ_INCREMENTAL_STATE_CLEARED: u64 = 1;
 const SEQ_NEEDS_INCREMENTAL_STATE: u64 = 2;
 const SLICE_BEGIN: u64 = 1;
 const SLICE_END: u64 = 2;
-const INSTANT: u64 = 3;
 /// Slice categories: user code, kernel code.
 const USER_IID: u64 = 1;
 const KERNEL_IID: u64 = 2;
@@ -61,6 +60,8 @@ pub struct TraceWriter<'a> {
     error: Option<std::io::Error>,
     pub slices: u64,
     pub dropped_short: u64,
+    /// Written at the end, merged where they overlap.
+    losses: Vec<Lost>,
 }
 
 impl<'a> TraceWriter<'a> {
@@ -96,6 +97,7 @@ impl<'a> TraceWriter<'a> {
             error: None,
             slices: 0,
             dropped_short: 0,
+            losses: vec![],
         };
         tw.packet(LOSS_SEQUENCE, |p| {
             p.uint(13, SEQ_INCREMENTAL_STATE_CLEARED);
@@ -106,8 +108,64 @@ impl<'a> TraceWriter<'a> {
         Ok(tw)
     }
 
+    /// The loss track: one slice per stretch of time with data lost (on any
+    /// thread), named by cause; threads and details in its args.
+    fn write_losses(&mut self) {
+        let mut losses = std::mem::take(&mut self.losses);
+        losses.sort_by_key(|l| (l.begin, l.end));
+        let mut i = 0;
+        while i < losses.len() {
+            let mut end = losses[i].end;
+            let mut j = i + 1;
+            while j < losses.len() && losses[j].begin <= end {
+                end = end.max(losses[j].end);
+                j += 1;
+            }
+            let group = &losses[i..j];
+            let distinct = |f: &dyn Fn(&Lost) -> Option<String>| {
+                let mut v: Vec<String> = vec![];
+                for s in group.iter().filter_map(f) {
+                    if !v.contains(&s) {
+                        v.push(s);
+                    }
+                }
+                v.join(", ")
+            };
+            let name = distinct(&|l| Some(loss_cause(l.loss).to_string()));
+            let threads = distinct(&|l| Some(l.tid.to_string()));
+            let details = distinct(&|l| loss_detail(l.loss));
+            let begin = group[0].begin;
+            self.packet(LOSS_SEQUENCE, |p| {
+                p.uint(8, begin);
+                p.message(11, |e| {
+                    e.uint(9, SLICE_BEGIN)
+                        .uint(11, LOSS_TRACK_UUID)
+                        .str(23, &name);
+                    let mut arg = |k: &str, v: &str| {
+                        e.message(4, |a| {
+                            a.str(10, k).str(6, v);
+                        });
+                    };
+                    arg("threads", &threads);
+                    arg("losses", &group.len().to_string());
+                    if !details.is_empty() {
+                        arg("detail", &details);
+                    }
+                });
+            });
+            self.packet(LOSS_SEQUENCE, |p| {
+                p.uint(8, end);
+                p.message(11, |e| {
+                    e.uint(9, SLICE_END).uint(11, LOSS_TRACK_UUID);
+                });
+            });
+            i = j;
+        }
+    }
+
     /// Flushes and atomically moves the file into place.
     pub fn finish(mut self) -> Result<()> {
+        self.write_losses();
         if let Some(e) = self.error.take() {
             return Err(e).context(|| format!("write {}", self.tmp.display()));
         }
@@ -288,14 +346,12 @@ impl Sink for TraceWriter<'_> {
         self.slices += 1;
     }
 
-    fn loss(&mut self, tid: i32, ts: u64, loss: Loss) {
-        self.packet(LOSS_SEQUENCE, |p| {
-            p.uint(8, ts);
-            p.message(11, |e| {
-                e.uint(9, INSTANT)
-                    .uint(11, LOSS_TRACK_UUID)
-                    .str(23, &format!("{} (tid {tid})", loss_name(loss)));
-            });
+    fn loss(&mut self, tid: i32, begin: u64, end: u64, loss: Loss) {
+        self.losses.push(Lost {
+            begin,
+            end: end.max(begin),
+            tid,
+            loss,
         });
     }
 }
@@ -304,7 +360,7 @@ impl Sink for TraceWriter<'_> {
 pub enum Event {
     Begin(i32, FuncKey, u64),
     Slice(Slice),
-    Loss(i32, u64, Loss),
+    Loss(i32, u64, u64, Loss),
 }
 
 impl TraceWriter<'_> {
@@ -312,7 +368,7 @@ impl TraceWriter<'_> {
         match *e {
             Event::Begin(tid, func, ts) => self.begin(tid, func, ts),
             Event::Slice(ref s) => self.slice(s),
-            Event::Loss(tid, ts, loss) => self.loss(tid, ts, loss),
+            Event::Loss(tid, begin, end, loss) => self.loss(tid, begin, end, loss),
         }
     }
 }
@@ -456,11 +512,28 @@ fn copy_trace(path: &Path, w: &mut dyn Write) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn loss_name(loss: Loss) -> String {
+pub fn loss_cause(loss: Loss) -> &'static str {
     match loss {
-        Loss::Overflow => "PT overflow".into(),
-        Loss::Truncated => "AUX buffer full".into(),
-        Loss::Missing => "AUX data missing".into(),
-        Loss::Decode(code) => format!("decode error: {}", crate::ipt::errstr(code)),
+        Loss::Overflow => "overflow",
+        Loss::Truncated => "AUX buffer full",
+        Loss::Missing => "AUX data missing",
+        Loss::Decode(_) => "decode error",
     }
+}
+
+fn loss_detail(loss: Loss) -> Option<String> {
+    match loss {
+        Loss::Overflow => Some("PT buffer overflow in the cpu".into()),
+        Loss::Truncated => Some("perf's AUX buffer was full".into()),
+        Loss::Missing => Some("bytes missing between AUX chunks".into()),
+        Loss::Decode(code) => Some(crate::ipt::errstr(code)),
+    }
+}
+
+/// Data lost on one thread, from `begin` to `end`.
+struct Lost {
+    begin: u64,
+    end: u64,
+    tid: i32,
+    loss: Loss,
 }

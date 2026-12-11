@@ -37,5 +37,5 @@ where m != 2 or rc != 2 or rd != 42 or ld != 42 or nested != 0
 having count(*) > 0
 union all
 select 'trace loss markers', count(*) from slice
-where name glob '*PT*' or name glob '*AUX*' or name glob 'decode error*'
+where track_id in (select id from track where name = 'Intel PT trace loss')
 having count(*) > 0;
