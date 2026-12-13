@@ -23,6 +23,7 @@ pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 | `system.pftrace` | Perfetto: sched switch/waking, thread state, syscalls (by default only without kernel tracing, which shows them; `--syscalls on|off`), irq, cpufreq, idle, rss_stat, process memory; streamed to disk every second |
 | `clock.txt`      | (tsc, boottime_ns) pairs sampled before and after recording         |
 | `vdso.so`        | this kernel's vdso image                                             |
+| `deleted/`       | copies of ELF files that traced tasks run but that were deleted (replaced by an update), from `/proc/PID/map_files` (needs root); named `INODE-PATH` |
 | `meta.txt`, `perfetto.cfg`, `tracebox.log` | the command line, scope and system-wide flag; the Perfetto config, tracebox's log |
 
 `--scope` picks user code (default), kernel code or both. Kernel tracing needs

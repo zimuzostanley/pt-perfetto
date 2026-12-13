@@ -78,6 +78,8 @@ const PT_CONFIG: &str = "intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/";
 /// The record directory's description of how it was recorded, for decode.
 pub const META: &str = "meta.txt";
 pub const META_SYSTEM_WIDE: &str = "system-wide: yes";
+/// Copies of deleted binaries that traced tasks run (see `save_deleted`).
+pub const DELETED_DIR: &str = "deleted";
 
 pub fn record(opts: &Options) -> Result<()> {
     preflight(opts)?;
@@ -86,6 +88,7 @@ pub fn record(opts: &Options) -> Result<()> {
 
     let mut clock = sample_clock();
     dump_vdso(&dir.join("vdso.so"))?;
+    save_deleted(&dir.join(DELETED_DIR), &opts.target, opts.system_wide);
     let tracebox = match find_tracebox(opts.tracebox.as_deref()) {
         Some(path) => Some(start_tracebox(&path, dir, opts.syscalls)?),
         None => {
@@ -558,6 +561,113 @@ fn dump_vdso(out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Copies the executable files that running target tasks map but that were
+/// deleted (typically replaced by an update): decode cannot read them from
+/// their path, and their code would be decode errors, each losing the trace
+/// up to the next sync point, which on a busy cpu includes other tasks. The
+/// kernel still has them, through /proc/PID/map_files. Saved as
+/// `INODE-PATH` (with `/` as `%`). Best effort: tasks may exit meanwhile.
+fn save_deleted(out: &Path, target: &Target, system_wide: bool) {
+    let pids: Vec<String> = match target {
+        _ if system_wide => fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .collect(),
+        Target::Pids(list) | Target::Tids(list) => list.split(',').map(str::to_string).collect(),
+        // A new process maps the current files.
+        Target::Command(_) | Target::All => return,
+    };
+    let (mut saved, mut bytes, mut failed) = (0, 0, 0);
+    let mut seen = std::collections::HashSet::new();
+    for pid in pids {
+        let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+            continue;
+        };
+        for line in maps.lines() {
+            let Some(m) = DeletedMapping::parse(line) else {
+                continue;
+            };
+            let name = deleted_name(m.inode, m.path);
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let dest = out.join(name);
+            let src = format!("/proc/{pid}/map_files/{:x}-{:x}", m.start, m.end);
+            match copy_elf(&src, out, &dest) {
+                Ok(Some(n)) => (saved, bytes) = (saved + 1, bytes + n),
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = fs::remove_file(&dest);
+                    failed += 1;
+                }
+            }
+        }
+    }
+    if saved > 0 {
+        eprintln!(
+            "saved {saved} deleted binaries that tasks run ({} MiB)",
+            bytes >> 20
+        );
+    }
+    if failed > 0 {
+        eprintln!(
+            "warning: could not save {failed} deleted binaries that tasks run (reading them needs root); their code will not decode"
+        );
+    }
+}
+
+/// Copies `src` to `dest` (in `dir`) if it is an ELF file: not e.g. JIT code
+/// in a memfd, which changes as it runs. Returns the bytes copied.
+fn copy_elf(src: &str, dir: &Path, dest: &Path) -> std::io::Result<Option<u64>> {
+    use std::io::{Read, Seek};
+    let mut from = fs::File::open(src)?;
+    let mut magic = [0u8; 4];
+    if from.read_exact(&mut magic).is_err() || &magic != b"\x7fELF" {
+        return Ok(None);
+    }
+    from.rewind()?;
+    fs::create_dir_all(dir)?;
+    std::io::copy(&mut from, &mut fs::File::create(dest)?).map(Some)
+}
+
+/// An executable mapping of a deleted file, from a /proc/PID/maps line.
+struct DeletedMapping<'a> {
+    start: u64,
+    end: u64,
+    inode: u64,
+    /// Without the " (deleted)" suffix.
+    path: &'a str,
+}
+
+impl<'a> DeletedMapping<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let mut f = line.splitn(6, ' ');
+        let (range, perms, _offset, _dev, inode) =
+            (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+        let path = f.next()?.trim_start().strip_suffix(" (deleted)")?;
+        let (start, end) = range.split_once('-')?;
+        (perms.contains('x') && path.starts_with('/')).then_some(DeletedMapping {
+            start: u64::from_str_radix(start, 16).ok()?,
+            end: u64::from_str_radix(end, 16).ok()?,
+            inode: inode.parse().ok()?,
+            path,
+        })
+    }
+}
+
+/// File name for the saved copy of deleted file `path` (inode `inode`).
+pub fn deleted_name(inode: u64, path: &str) -> String {
+    format!("{inode}{}", deleted_suffix(path))
+}
+
+/// The part of `deleted_name` that names the path.
+pub fn deleted_suffix(path: &str) -> String {
+    format!("-{}", path.replace('/', "%"))
+}
+
 /// `__run-after FD -- CMD...`: waits for a byte on FD, then execs CMD; exits
 /// if FD closes without one. Used so tracing is active before the workload
 /// starts, and the workload never runs untraced.
@@ -620,6 +730,27 @@ fn give_to_invoking_user(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_executable_mappings_are_found() {
+        let m = DeletedMapping::parse(
+            "0021e000-0021f000 r-xp 00001000 103:02 4433 /usr/lib/libXi.so.6 (deleted)",
+        )
+        .unwrap();
+        // maps pads addresses with zeros; map_files names do not.
+        assert_eq!(
+            (m.start, m.end, m.inode, m.path),
+            (0x21e000, 0x21f000, 4433, "/usr/lib/libXi.so.6")
+        );
+        // A path with spaces.
+        let m = DeletedMapping::parse("1-2 r-xp 0 0:1 9 /opt/my app/bin (deleted)").unwrap();
+        assert_eq!(m.path, "/opt/my app/bin");
+        // Not executable, not deleted, not a file.
+        assert!(DeletedMapping::parse("1-2 r--p 0 0:1 9 /usr/lib/libXi.so.6 (deleted)").is_none());
+        assert!(DeletedMapping::parse("1-2 r-xp 0 0:1 9 /usr/lib/libXi.so.6").is_none());
+        assert!(DeletedMapping::parse("1-2 r-xp 0 0:0 0 [vdso]").is_none());
+        assert_eq!(deleted_name(9, "/usr/lib/a.so"), "9-%usr%lib%a.so");
+    }
 
     #[test]
     fn syscalls_are_optional() {

@@ -28,6 +28,7 @@ for mode in user task system; do
   c++ -O2 -g "$here/gotchas.cc" -o "$out/$mode/gotchas"
   rm -rf "$out/$mode/gotchas-rec"
   "$pt" record -o "$out/$mode/gotchas-rec" "$@" -- "$out/$mode/gotchas" >/dev/null
-  chown -R "$user" "$out/$mode" "$pt"
+  chown -R "$user" "$out/$mode"
 done
+chown "$user" "$out" "$pt"
 echo "recorded to $out"

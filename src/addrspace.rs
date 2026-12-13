@@ -4,6 +4,7 @@
 //! decode workers share it freely.
 
 use crate::perf::{Event, PerfData};
+use crate::record;
 use crate::symbols::{self, SymbolTable};
 use crate::util::{self, Mmap};
 use std::collections::HashMap;
@@ -398,8 +399,15 @@ impl AddrSpace {
 /// is left without code (`data: None`): decoding it with the wrong bytes would
 /// produce wrong call stacks, while missing code shows up as decode errors.
 fn load_binary(path: &str, record_dir: &Path, id: FileId) -> Binary {
+    // A deleted file's copy, saved by record, was taken from the mapping
+    // itself: an inode in its name is the mapped file's.
+    let copy = path
+        .strip_suffix(" (deleted)")
+        .and_then(|orig| saved_copy(&record_dir.join(record::DELETED_DIR), orig, id));
     let file = if path == "[vdso]" {
         record_dir.join("vdso.so")
+    } else if let Some(copy) = &copy {
+        copy.clone()
     } else {
         PathBuf::from(path)
     };
@@ -411,7 +419,9 @@ fn load_binary(path: &str, record_dir: &Path, id: FileId) -> Binary {
     let mut problem = None;
     let same = |d: &[u8]| match id {
         FileId::BuildId(expected) => symbols::build_id(d).as_deref() == Some(expected),
-        FileId::Inode(ino) => std::fs::metadata(&file).is_ok_and(|m| m.ino() == ino),
+        FileId::Inode(ino) => {
+            copy.is_some() || std::fs::metadata(&file).is_ok_and(|m| m.ino() == ino)
+        }
         FileId::Unknown => true,
     };
     match &data {
@@ -444,6 +454,25 @@ fn load_binary(path: &str, record_dir: &Path, id: FileId) -> Binary {
     }
 }
 
+/// The saved copy of deleted file `path` in `dir` (see `record::save_deleted`):
+/// the one with the mapping's inode, or else (identified by build-id, or not
+/// at all) any copy of that path.
+fn saved_copy(dir: &Path, path: &str, id: FileId) -> Option<PathBuf> {
+    if let FileId::Inode(ino) = id {
+        let copy = dir.join(record::deleted_name(ino, path));
+        return copy.exists().then_some(copy);
+    }
+    let suffix = record::deleted_suffix(path);
+    let mut copies: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(&suffix)))
+        .map(|e| e.path())
+        .collect();
+    copies.sort();
+    copies.into_iter().next()
+}
+
 impl Binary {
     /// A binary whose code is not read: one with no file behind it (JIT code,
     /// special mappings) or no longer mapped. Only its name is kept.
@@ -461,4 +490,24 @@ impl Binary {
 
 pub fn short_path(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleted_files_load_from_their_saved_copy() {
+        let dir = std::env::temp_dir().join(format!("pt-perfetto-deleted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ino in [7, 8] {
+            std::fs::write(dir.join(record::deleted_name(ino, "/usr/lib/a.so")), b"x").unwrap();
+        }
+        let copy = |id| saved_copy(&dir, "/usr/lib/a.so", id);
+        assert_eq!(copy(FileId::Inode(8)), Some(dir.join("8-%usr%lib%a.so")));
+        assert_eq!(copy(FileId::Inode(9)), None, "another version of the file");
+        assert_eq!(copy(FileId::Unknown), Some(dir.join("7-%usr%lib%a.so")));
+        assert_eq!(saved_copy(&dir, "/usr/lib/b.so", FileId::Unknown), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
