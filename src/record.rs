@@ -78,8 +78,9 @@ const PT_CONFIG: &str = "intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/";
 /// The record directory's description of how it was recorded, for decode.
 pub const META: &str = "meta.txt";
 pub const META_SYSTEM_WIDE: &str = "system-wide: yes";
-/// Copies of deleted binaries that traced tasks run (see `save_deleted`).
-pub const DELETED_DIR: &str = "deleted";
+/// Copies of binaries that traced tasks run but that are not at their path
+/// (see `save_unreachable`).
+pub const SAVED_DIR: &str = "saved";
 
 pub fn record(opts: &Options) -> Result<()> {
     preflight(opts)?;
@@ -88,7 +89,7 @@ pub fn record(opts: &Options) -> Result<()> {
 
     let mut clock = sample_clock();
     dump_vdso(&dir.join("vdso.so"))?;
-    save_deleted(&dir.join(DELETED_DIR), &opts.target, opts.system_wide);
+    save_unreachable(&dir.join(SAVED_DIR), &opts.target, opts.system_wide);
     let tracebox = match find_tracebox(opts.tracebox.as_deref()) {
         Some(path) => Some(start_tracebox(&path, dir, opts.syscalls)?),
         None => {
@@ -561,13 +562,15 @@ fn dump_vdso(out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies the executable files that running target tasks map but that were
-/// deleted (typically replaced by an update): decode cannot read them from
-/// their path, and their code would be decode errors, each losing the trace
-/// up to the next sync point, which on a busy cpu includes other tasks. The
-/// kernel still has them, through /proc/PID/map_files. Saved as
-/// `INODE-PATH` (with `/` as `%`). Best effort: tasks may exit meanwhile.
-fn save_deleted(out: &Path, target: &Target, system_wide: bool) {
+/// Copies the executable files that running target tasks map but that decode
+/// cannot find at their path: deleted ones (typically replaced by an update),
+/// and those of tasks in another mount namespace (containers), whose path
+/// names another file here or none. Their code would be decode errors, each
+/// losing the trace up to the next sync point, which on a busy cpu includes
+/// other tasks. The kernel still has them, through /proc/PID/map_files.
+/// Saved as `INODE-PATH` (with `/` as `%`). Best effort: tasks may exit
+/// meanwhile.
+fn save_unreachable(out: &Path, target: &Target, system_wide: bool) {
     let pids: Vec<String> = match target {
         _ if system_wide => fs::read_dir("/proc")
             .into_iter()
@@ -587,11 +590,11 @@ fn save_deleted(out: &Path, target: &Target, system_wide: bool) {
             continue;
         };
         for line in maps.lines() {
-            let Some(m) = DeletedMapping::parse(line) else {
+            let Some(m) = FileMapping::parse(line) else {
                 continue;
             };
-            let name = deleted_name(m.inode, m.path);
-            if !seen.insert(name.clone()) {
+            let name = saved_name(m.inode, m.path);
+            if !seen.insert(name.clone()) || m.reachable() {
                 continue;
             }
             let dest = out.join(name);
@@ -608,13 +611,13 @@ fn save_deleted(out: &Path, target: &Target, system_wide: bool) {
     }
     if saved > 0 {
         eprintln!(
-            "saved {saved} deleted binaries that tasks run ({} MiB)",
+            "saved {saved} binaries that tasks run but that are not at their path (deleted, or in a container) ({} MiB)",
             bytes >> 20
         );
     }
     if failed > 0 {
         eprintln!(
-            "warning: could not save {failed} deleted binaries that tasks run (reading them needs root); their code will not decode"
+            "warning: could not save {failed} binaries that tasks run but that are not at their path (reading them needs root); their code will not decode"
         );
     }
 }
@@ -622,7 +625,7 @@ fn save_deleted(out: &Path, target: &Target, system_wide: bool) {
 /// Copies `src` to `dest` (in `dir`) if it is an ELF file: not e.g. JIT code
 /// in a memfd, which changes as it runs. Returns the bytes copied.
 fn copy_elf(src: &str, dir: &Path, dest: &Path) -> std::io::Result<Option<u64>> {
-    use std::io::{Read, Seek};
+    use std::io::Seek;
     let mut from = fs::File::open(src)?;
     let mut magic = [0u8; 4];
     if from.read_exact(&mut magic).is_err() || &magic != b"\x7fELF" {
@@ -633,38 +636,52 @@ fn copy_elf(src: &str, dir: &Path, dest: &Path) -> std::io::Result<Option<u64>> 
     std::io::copy(&mut from, &mut fs::File::create(dest)?).map(Some)
 }
 
-/// An executable mapping of a deleted file, from a /proc/PID/maps line.
-struct DeletedMapping<'a> {
+/// An executable file mapping, from a /proc/PID/maps line.
+struct FileMapping<'a> {
     start: u64,
     end: u64,
     inode: u64,
     /// Without the " (deleted)" suffix.
     path: &'a str,
+    deleted: bool,
 }
 
-impl<'a> DeletedMapping<'a> {
+impl<'a> FileMapping<'a> {
     fn parse(line: &'a str) -> Option<Self> {
         let mut f = line.splitn(6, ' ');
         let (range, perms, _offset, _dev, inode) =
             (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-        let path = f.next()?.trim_start().strip_suffix(" (deleted)")?;
+        let path = f.next()?.trim_start();
+        let (path, deleted) = match path.strip_suffix(" (deleted)") {
+            Some(p) => (p, true),
+            None => (path, false),
+        };
         let (start, end) = range.split_once('-')?;
-        (perms.contains('x') && path.starts_with('/')).then_some(DeletedMapping {
+        (perms.contains('x') && path.starts_with('/')).then_some(FileMapping {
             start: u64::from_str_radix(start, 16).ok()?,
             end: u64::from_str_radix(end, 16).ok()?,
             inode: inode.parse().ok()?,
             path,
+            deleted,
         })
+    }
+
+    /// Whether the file at the path (in our mount namespace) is the mapped
+    /// one. By inode only: the device numbers in maps and from stat differ
+    /// on some filesystems (btrfs subvolumes).
+    fn reachable(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        !self.deleted && fs::metadata(self.path).is_ok_and(|m| m.ino() == self.inode)
     }
 }
 
-/// File name for the saved copy of deleted file `path` (inode `inode`).
-pub fn deleted_name(inode: u64, path: &str) -> String {
-    format!("{inode}{}", deleted_suffix(path))
+/// File name for the saved copy of `path` (inode `inode`).
+pub fn saved_name(inode: u64, path: &str) -> String {
+    format!("{inode}{}", saved_suffix(path))
 }
 
-/// The part of `deleted_name` that names the path.
-pub fn deleted_suffix(path: &str) -> String {
+/// The part of `saved_name` that names the path.
+pub fn saved_suffix(path: &str) -> String {
     format!("-{}", path.replace('/', "%"))
 }
 
@@ -732,24 +749,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deleted_executable_mappings_are_found() {
-        let m = DeletedMapping::parse(
+    fn file_mappings_are_found() {
+        let m = FileMapping::parse(
             "0021e000-0021f000 r-xp 00001000 103:02 4433 /usr/lib/libXi.so.6 (deleted)",
         )
         .unwrap();
         // maps pads addresses with zeros; map_files names do not.
         assert_eq!(
-            (m.start, m.end, m.inode, m.path),
-            (0x21e000, 0x21f000, 4433, "/usr/lib/libXi.so.6")
+            (m.start, m.end, m.inode, m.path, m.deleted),
+            (0x21e000, 0x21f000, 4433, "/usr/lib/libXi.so.6", true)
         );
         // A path with spaces.
-        let m = DeletedMapping::parse("1-2 r-xp 0 0:1 9 /opt/my app/bin (deleted)").unwrap();
+        let m = FileMapping::parse("1-2 r-xp 0 0:1 9 /opt/my app/bin (deleted)").unwrap();
         assert_eq!(m.path, "/opt/my app/bin");
-        // Not executable, not deleted, not a file.
-        assert!(DeletedMapping::parse("1-2 r--p 0 0:1 9 /usr/lib/libXi.so.6 (deleted)").is_none());
-        assert!(DeletedMapping::parse("1-2 r-xp 0 0:1 9 /usr/lib/libXi.so.6").is_none());
-        assert!(DeletedMapping::parse("1-2 r-xp 0 0:0 0 [vdso]").is_none());
-        assert_eq!(deleted_name(9, "/usr/lib/a.so"), "9-%usr%lib%a.so");
+        let m = FileMapping::parse("1-2 r-xp 0 0:1 9 /usr/lib/libXi.so.6").unwrap();
+        assert!(!m.deleted);
+        // Not executable, not a file.
+        assert!(FileMapping::parse("1-2 r--p 0 0:1 9 /usr/lib/libXi.so.6").is_none());
+        assert!(FileMapping::parse("1-2 r-xp 0 0:0 0 [vdso]").is_none());
+        assert_eq!(saved_name(9, "/usr/lib/a.so"), "9-%usr%lib%a.so");
+    }
+
+    #[test]
+    fn only_files_not_at_their_path_are_saved() {
+        use std::os::unix::fs::MetadataExt;
+        let exe = std::env::current_exe().unwrap();
+        let (path, ino) = (exe.to_str().unwrap(), fs::metadata(&exe).unwrap().ino());
+        let line = |ino: u64, tail: &str| format!("1-2 r-xp 0 0:1 {ino} {path}{tail}");
+        let reachable = |l: String| FileMapping::parse(&l).unwrap().reachable();
+        assert!(reachable(line(ino, "")));
+        // Another mount namespace's file at the same path, or none.
+        assert!(!reachable(line(ino + 1, "")));
+        assert!(!reachable(line(ino, "/missing")));
+        assert!(!reachable(line(ino, " (deleted)")));
     }
 
     #[test]

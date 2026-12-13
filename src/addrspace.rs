@@ -399,92 +399,93 @@ impl AddrSpace {
 /// is left without code (`data: None`): decoding it with the wrong bytes would
 /// produce wrong call stacks, while missing code shows up as decode errors.
 fn load_binary(path: &str, record_dir: &Path, id: FileId) -> Binary {
-    // A deleted file's copy, saved by record, was taken from the mapping
-    // itself: an inode in its name is the mapped file's.
-    let copy = path
-        .strip_suffix(" (deleted)")
-        .and_then(|orig| saved_copy(&record_dir.join(record::DELETED_DIR), orig, id));
-    let file = if path == "[vdso]" {
-        record_dir.join("vdso.so")
-    } else if let Some(copy) = &copy {
-        copy.clone()
-    } else {
-        PathBuf::from(path)
-    };
     // Code with no file: JIT-compiled (perf's //anon) or other special mappings.
     if path.starts_with("//") || (path.starts_with('[') && path != "[vdso]") {
         return Binary::unused(path);
     }
-    let mut data = Mmap::open(&file).ok().filter(|d| !d.is_empty());
-    let mut problem = None;
-    let same = |d: &[u8]| match id {
-        FileId::BuildId(expected) => symbols::build_id(d).as_deref() == Some(expected),
-        FileId::Inode(ino) => {
-            copy.is_some() || std::fs::metadata(&file).is_ok_and(|m| m.ino() == ino)
-        }
-        FileId::Unknown => true,
-    };
-    match &data {
-        None => {
-            problem = Some(format!(
-                "{path}: cannot read {}; its code is not decoded",
-                file.display()
-            ))
-        }
-        Some(d) if path != "[vdso]" && !same(d) => {
-            // Decoding with other code would follow wrong paths.
-            problem = Some(format!(
-                "{path}: not the file that was mapped (changed since recording, or another mount namespace's); its code is not decoded"
-            ));
-            data = None;
-        }
-        _ => {}
+    if path == "[vdso]" {
+        let file = record_dir.join("vdso.so");
+        let data = Mmap::open(&file).ok().filter(|d| !d.is_empty());
+        let problem = data
+            .is_none()
+            .then(|| format!("[vdso]: cannot read {}", file.display()));
+        return Binary::new(path, file, data, problem);
     }
-    let (symbols, segments) = match &data {
-        Some(d) => (SymbolTable::from_elf(d), symbols::load_segments(d)),
-        None => (SymbolTable::default(), vec![]),
+    // The file at the path, unless deleted, then the copies record saved of
+    // files not at their path (deleted, or another mount namespace's): the
+    // first that is the mapped file.
+    let (orig, deleted) = match path.strip_suffix(" (deleted)") {
+        Some(orig) => (orig, true),
+        None => (path, false),
     };
-    Binary {
-        path: path.to_string(),
-        file,
-        data,
-        symbols,
-        segments,
-        problem,
+    let here = (!deleted).then(|| PathBuf::from(orig));
+    let copies = saved_copies(&record_dir.join(record::SAVED_DIR), orig);
+    let mut readable = None;
+    for (file, copy_ino) in here.map(|f| (f, None)).into_iter().chain(copies) {
+        let Some(data) = Mmap::open(&file).ok().filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        let same = match id {
+            FileId::BuildId(expected) => symbols::build_id(&data).as_deref() == Some(expected),
+            FileId::Inode(ino) => match copy_ino {
+                Some(copy) => copy == ino,
+                None => std::fs::metadata(&file).is_ok_and(|m| m.ino() == ino),
+            },
+            FileId::Unknown => true,
+        };
+        if same {
+            return Binary::new(path, file, Some(data), None);
+        }
+        readable.get_or_insert(file);
     }
+    // Decoding with other code would follow wrong paths.
+    let problem = match readable {
+        Some(_) => format!(
+            "{path}: not the file that was mapped (changed since recording, or another mount namespace's, not saved); its code is not decoded"
+        ),
+        None => format!("{path}: cannot read {orig}; its code is not decoded"),
+    };
+    Binary::new(path, PathBuf::from(orig), None, Some(problem))
 }
 
-/// The saved copy of deleted file `path` in `dir` (see `record::save_deleted`):
-/// the one with the mapping's inode, or else (identified by build-id, or not
-/// at all) any copy of that path.
-fn saved_copy(dir: &Path, path: &str, id: FileId) -> Option<PathBuf> {
-    if let FileId::Inode(ino) = id {
-        let copy = dir.join(record::deleted_name(ino, path));
-        return copy.exists().then_some(copy);
-    }
-    let suffix = record::deleted_suffix(path);
-    let mut copies: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
+/// The copies of `path` in `dir` (see `record::save_unreachable`), each with
+/// the inode of the file it was copied from, in name order.
+fn saved_copies(dir: &Path, path: &str) -> Vec<(PathBuf, Option<u64>)> {
+    let suffix = record::saved_suffix(path);
+    let mut copies: Vec<(PathBuf, Option<u64>)> = std::fs::read_dir(dir)
+        .into_iter()
         .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(&suffix)))
-        .map(|e| e.path())
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let ino = name.strip_suffix(&suffix)?.parse().ok()?;
+            Some((e.path(), Some(ino)))
+        })
         .collect();
     copies.sort();
-    copies.into_iter().next()
+    copies
 }
 
 impl Binary {
+    fn new(path: &str, file: PathBuf, data: Option<Mmap>, problem: Option<String>) -> Binary {
+        let (symbols, segments) = match &data {
+            Some(d) => (SymbolTable::from_elf(d), symbols::load_segments(d)),
+            None => (SymbolTable::default(), vec![]),
+        };
+        Binary {
+            path: path.to_string(),
+            file,
+            data,
+            symbols,
+            segments,
+            problem,
+        }
+    }
+
     /// A binary whose code is not read: one with no file behind it (JIT code,
     /// special mappings) or no longer mapped. Only its name is kept.
     fn unused(path: &str) -> Binary {
-        Binary {
-            path: path.to_string(),
-            file: PathBuf::from(path),
-            data: None,
-            symbols: SymbolTable::default(),
-            segments: vec![],
-            problem: None,
-        }
+        Binary::new(path, PathBuf::from(path), None, None)
     }
 }
 
@@ -497,17 +498,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deleted_files_load_from_their_saved_copy() {
-        let dir = std::env::temp_dir().join(format!("pt-perfetto-deleted-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn files_not_at_their_path_load_from_their_saved_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("pt-perfetto-saved-{}", std::process::id()));
+        let saved = dir.join(record::SAVED_DIR);
+        std::fs::create_dir_all(&saved).unwrap();
+        let here = dir.join("a.so");
+        std::fs::write(&here, b"here").unwrap();
+        let here_ino = std::fs::metadata(&here).unwrap().ino();
+        let path = here.to_str().unwrap();
         for ino in [7, 8] {
-            std::fs::write(dir.join(record::deleted_name(ino, "/usr/lib/a.so")), b"x").unwrap();
+            std::fs::write(saved.join(record::saved_name(ino, path)), b"copy").unwrap();
         }
-        let copy = |id| saved_copy(&dir, "/usr/lib/a.so", id);
-        assert_eq!(copy(FileId::Inode(8)), Some(dir.join("8-%usr%lib%a.so")));
-        assert_eq!(copy(FileId::Inode(9)), None, "another version of the file");
-        assert_eq!(copy(FileId::Unknown), Some(dir.join("7-%usr%lib%a.so")));
-        assert_eq!(saved_copy(&dir, "/usr/lib/b.so", FileId::Unknown), None);
+        let file = |path: &str, id| {
+            let b = load_binary(path, &dir, id);
+            (b.data.is_some()).then(|| b.file.file_name().unwrap().to_str().unwrap().to_string())
+        };
+        let copy = |ino| Some(record::saved_name(ino, path));
+        // The file at the path, if it is the mapped one; else its saved copy.
+        assert_eq!(file(path, FileId::Inode(here_ino)), Some("a.so".into()));
+        assert_eq!(
+            file(path, FileId::Inode(8)),
+            copy(8),
+            "another mount namespace's"
+        );
+        let deleted = format!("{path} (deleted)");
+        assert_eq!(
+            file(&deleted, FileId::Inode(here_ino)),
+            None,
+            "not the file here"
+        );
+        assert_eq!(file(&deleted, FileId::Inode(7)), copy(7));
+        assert_eq!(file(&deleted, FileId::Unknown), copy(7));
+        assert_eq!(
+            file(path, FileId::Inode(9)),
+            None,
+            "another version of the file"
+        );
+        let b = load_binary(path, &dir, FileId::Inode(9));
+        assert!(b.problem.unwrap().contains("not the file that was mapped"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

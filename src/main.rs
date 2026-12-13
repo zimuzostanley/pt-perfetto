@@ -38,10 +38,10 @@ usage:
 record   traces user code (default), kernel code or both, of the given tasks or, with -a,
          of every task (while COMMAND runs, else until Ctrl-C or --duration). Needs root
          or kernel.perf_event_paranoid <= 0; kernel tracing needs root. Writes DIR
-         (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so, deleted/
-         (copies of deleted binaries that tasks run, as root). The system
-         trace records syscalls unless kernel code is traced (which shows them);
-         --syscalls overrides that.
+         (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so, saved/
+         (as root: copies of binaries that tasks run but that are deleted or in a
+         container). The system trace records syscalls unless kernel code is traced
+         (which shows them); --syscalls overrides that.
 decode   writes OUT (default DIR/trace.pftrace.gz; gzipped if it ends in .gz) and a
          pprof profile (OUT with .pftrace[.gz] replaced by .pb.gz) with exact call
          counts and self time. --min-dur
