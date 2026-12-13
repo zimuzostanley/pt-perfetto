@@ -1,6 +1,13 @@
 //! Function symbol tables from ELF files, and name demangling.
 
-use object::{Object, ObjectSegment, ObjectSymbol, SymbolKind};
+use crate::util::FastMap;
+use object::elf::FileHeader64;
+use object::read::elf::{FileHeader, SectionHeader};
+use object::Endianness;
+use object::{
+    Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationTarget,
+    SymbolKind,
+};
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,6 +20,8 @@ pub struct Func {
     /// Start of the function this range belongs to. Differs from `start` for
     /// split-off parts (`foo.cold`, `foo.part.0`), which count as `foo`.
     pub owner: u64,
+    /// A `.cold` part: code reached from inside its function, not called.
+    pub cold: bool,
     pub name: String,
 }
 
@@ -23,26 +32,26 @@ pub struct SymbolTable {
 }
 
 impl SymbolTable {
-    /// Reads `.symtab` (or, failing that, `.dynsym`) from an ELF image. If
-    /// the image has no `.symtab`, a separate debug file found by build-id is
-    /// used instead.
+    /// Reads `.symtab` (or, failing that, `.dynsym`) from an ELF image, plus
+    /// its PLT stubs. If the image has no `.symtab`, a separate debug file
+    /// found by build-id is used instead.
     pub fn from_elf(data: &[u8]) -> SymbolTable {
         let Ok(file) = object::File::parse(data) else {
             return SymbolTable::default();
         };
-        let symtab = functions(file.symbols());
-        if !symtab.is_empty() {
-            return Self::build(symtab);
-        }
-        if let Some(debug) = debug_file(&file).and_then(|p| std::fs::read(p).ok()) {
-            if let Ok(debug_file) = object::File::parse(&*debug) {
-                let symtab = functions(debug_file.symbols());
-                if !symtab.is_empty() {
-                    return Self::build(symtab);
+        let mut syms = functions(&file, file.symbols());
+        if syms.is_empty() {
+            if let Some(debug) = debug_file(&file).and_then(|p| std::fs::read(p).ok()) {
+                if let Ok(debug_file) = object::File::parse(&*debug) {
+                    syms = functions(&debug_file, debug_file.symbols());
                 }
             }
         }
-        Self::build(functions(file.dynamic_symbols()))
+        if syms.is_empty() {
+            syms = functions(&file, file.dynamic_symbols());
+        }
+        syms.extend(plt_stubs(&file, data));
+        Self::build(syms)
     }
 
     /// Reads a /proc/kallsyms copy: text symbols of the kernel and modules.
@@ -55,31 +64,38 @@ impl SymbolTable {
                 let addr = u64::from_str_radix(f.next()?, 16).ok()?;
                 let kind = f.next()?;
                 let name = f.next()?;
-                (addr != 0 && matches!(kind, "t" | "T")).then_some((addr, 0, name, kind == "T"))
+                (addr != 0 && matches!(kind, "t" | "T")).then(|| Sym {
+                    start: addr,
+                    size: 0,
+                    limit: u64::MAX,
+                    name: name.to_string(),
+                    global: kind == "T",
+                })
             })
             .collect();
         Self::build(syms)
     }
 
-    /// Builds a table from (start, size, mangled name, is_global).
-    fn build(mut raw: Vec<(u64, u64, &str, bool)>) -> SymbolTable {
+    fn build(mut raw: Vec<Sym>) -> SymbolTable {
         // Prefer global names, then sized symbols, for aliases at one address.
-        raw.sort_by_key(|&(start, size, _, global)| (start, !global, size == 0));
-        raw.dedup_by_key(|s| s.0);
+        raw.sort_by_key(|s| (s.start, !s.global, s.size == 0));
+        raw.dedup_by_key(|s| s.start);
 
         let mut funcs: Vec<Func> = Vec::with_capacity(raw.len());
-        for (i, &(start, size, name, _)) in raw.iter().enumerate() {
-            let next = raw.get(i + 1).map_or(u64::MAX, |s| s.0);
-            let end = if size == 0 {
-                next
+        let mut raw = raw.into_iter().peekable();
+        while let Some(s) = raw.next() {
+            let next = raw.peek().map_or(u64::MAX, |n| n.start);
+            let end = if s.size == 0 {
+                next.min(s.limit)
             } else {
-                (start + size).min(next)
+                (s.start + s.size).min(next)
             };
             funcs.push(Func {
-                start,
+                start: s.start,
                 end,
-                owner: start,
-                name: name.to_string(),
+                owner: s.start,
+                cold: s.name.contains(".cold"),
+                name: s.name,
             });
         }
 
@@ -136,13 +152,119 @@ impl SymbolTable {
     }
 }
 
-/// Defined code symbols as (start, size, name, is_global).
+/// A function symbol, before its end is known.
+struct Sym {
+    start: u64,
+    /// 0 if not given: the function runs to the next symbol.
+    size: u64,
+    /// End of the symbol's section: no function runs past it.
+    limit: u64,
+    name: String,
+    global: bool,
+}
+
+/// Defined code symbols.
 fn functions<'d, S: ObjectSymbol<'d>>(
+    file: &object::File<'d>,
     syms: impl Iterator<Item = S>,
-) -> Vec<(u64, u64, &'d str, bool)> {
+) -> Vec<Sym> {
     syms.filter(|s| s.kind() == SymbolKind::Text && s.is_definition() && s.address() != 0)
-        .filter_map(|s| Some((s.address(), s.size(), s.name().ok()?, s.is_global())))
+        .filter_map(|s| {
+            let section = s
+                .section_index()
+                .and_then(|i| file.section_by_index(i).ok());
+            Some(Sym {
+                start: s.address(),
+                size: s.size(),
+                limit: section.map_or(u64::MAX, |sec| sec.address() + sec.size()),
+                name: s.name().ok()?.to_string(),
+                global: s.is_global(),
+            })
+        })
         .collect()
+}
+
+/// `name@plt` for each PLT stub: the 16-byte entries of `.plt`, `.plt.sec`
+/// and `.plt.got` that jump through a GOT slot, named by the dynamic
+/// relocation that fills the slot. (Lazy-binding entries that only push an
+/// index and jump to the PLT's first entry are left unnamed.)
+fn plt_stubs(file: &object::File, data: &[u8]) -> Vec<Sym> {
+    let (Some(relocs), Some(dynsyms)) = (file.dynamic_relocations(), file.dynamic_symbol_table())
+    else {
+        return vec![];
+    };
+    // Section entry sizes are only in the ELF headers.
+    let Ok(elf) = FileHeader64::<Endianness>::parse(data) else {
+        return vec![];
+    };
+    let Ok(endian) = elf.endian() else {
+        return vec![];
+    };
+    let Ok(sections) = elf.sections(endian, data) else {
+        return vec![];
+    };
+    // Exported ifuncs by resolver address, for slots filled by calling one.
+    let ifuncs: FastMap<u64, &str> = dynsyms
+        .symbols()
+        .filter(|s| s.kind() == SymbolKind::Text && s.address() != 0)
+        .filter_map(|s| Some((s.address(), s.name().ok()?)))
+        .collect();
+    let slots: FastMap<u64, &str> = relocs
+        .filter_map(|(slot, r)| {
+            let name = match r.target() {
+                RelocationTarget::Symbol(i) => dynsyms.symbol_by_index(i).ok()?.name().ok()?,
+                // IRELATIVE: the addend is the ifunc's resolver.
+                RelocationTarget::Absolute => *ifuncs.get(&u64::try_from(r.addend()).ok()?)?,
+                _ => return None,
+            };
+            (!name.is_empty()).then_some((slot, name))
+        })
+        .collect();
+    let mut stubs = vec![];
+    for section in [".plt", ".plt.sec", ".plt.got"] {
+        let Some((_, sec)) = sections.section_by_name(endian, section.as_bytes()) else {
+            continue;
+        };
+        let Ok(code) = sec.data(endian, data) else {
+            continue;
+        };
+        // 16-byte entries, but `.plt.got` has 8-byte ones without IBT.
+        let size = match sec.sh_entsize(endian) {
+            0 => 16,
+            n => n,
+        };
+        for (i, entry) in code.chunks_exact(size as usize).enumerate() {
+            let addr = sec.sh_addr(endian) + size * i as u64;
+            let Some(slot) = got_jump(entry, addr) else {
+                continue;
+            };
+            if let Some(name) = slots.get(&slot) {
+                stubs.push(Sym {
+                    start: addr,
+                    size,
+                    limit: u64::MAX,
+                    name: format!("{name}@plt"),
+                    global: true,
+                });
+            }
+        }
+    }
+    stubs
+}
+
+/// The GOT slot that a PLT entry at `addr` jumps through: `jmp *slot(%rip)`,
+/// after an optional `endbr64` and `bnd` prefix.
+fn got_jump(entry: &[u8], addr: u64) -> Option<u64> {
+    const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
+    let mut i = if entry.starts_with(&ENDBR64) { 4 } else { 0 };
+    if entry.get(i) == Some(&0xf2) {
+        i += 1;
+    }
+    if entry.get(i..i + 2)? != [0xff, 0x25] {
+        return None;
+    }
+    let disp = i32::from_le_bytes(entry.get(i + 2..i + 6)?.try_into().ok()?);
+    Some((addr + i as u64 + 6).wrapping_add_signed(disp.into()))
 }
 
 /// `foo.cold`, `foo.cold.3`, `foo.part.0`, `foo.part.0.cold` -> `foo`.
@@ -190,6 +312,9 @@ pub fn load_segments(data: &[u8]) -> Vec<(u64, u64, u64)> {
 /// pathological template names stay readable and cheap to store.
 pub fn display_name(mangled: &str) -> String {
     const MAX: usize = 180;
+    if let Some(stub) = mangled.strip_suffix("@plt") {
+        return format!("{}@plt", display_name(stub));
+    }
     let name = if is_rust(mangled) {
         format!("{:#}", rustc_demangle::demangle(mangled))
     } else if let Ok(sym) = cpp_demangle::Symbol::new(mangled) {
@@ -230,6 +355,80 @@ fn is_rust(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A table from (start, size, name, is_global), all in one section.
+    fn table(syms: &[(u64, u64, &str, bool)]) -> SymbolTable {
+        SymbolTable::build(
+            syms.iter()
+                .map(|&(start, size, name, global)| Sym {
+                    start,
+                    size,
+                    limit: u64::MAX,
+                    name: name.to_string(),
+                    global,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn an_unsized_symbol_ends_with_its_section() {
+        // `_init` (unsized, in .init) must not run on over the PLT after it.
+        let t = SymbolTable::build(vec![
+            Sym {
+                start: 0x1000,
+                size: 0,
+                limit: 0x101b,
+                name: "_init".into(),
+                global: true,
+            },
+            Sym {
+                start: 0x1150,
+                size: 16,
+                limit: u64::MAX,
+                name: "puts@plt".into(),
+                global: true,
+            },
+        ]);
+        assert_eq!(t.lookup(0x1010).unwrap().name, "_init");
+        assert!(t.lookup(0x1020).is_none());
+        assert_eq!(t.lookup(0x1158).unwrap().name, "puts@plt");
+    }
+
+    #[test]
+    fn plt_entries_jump_through_their_got_slot() {
+        // .plt.sec: endbr64; bnd jmp *0x2e76(%rip)
+        let sec = [
+            0xf3, 0x0f, 0x1e, 0xfa, 0xf2, 0xff, 0x25, 0x76, 0x2e, 0, 0, 0x0f, 0x1f, 0x44, 0, 0,
+        ];
+        assert_eq!(got_jump(&sec, 0x1150), Some(0x1150 + 11 + 0x2e76));
+        // Classic .plt entry: jmp *0x2fe2(%rip); push $0; jmp .plt
+        let classic = [
+            0xff, 0x25, 0xe2, 0x2f, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0xe0, 0xff, 0xff, 0xff,
+        ];
+        assert_eq!(got_jump(&classic, 0x1030), Some(0x1030 + 6 + 0x2fe2));
+        // Negative displacement.
+        let back = [
+            0xff, 0x25, 0xf0, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(got_jump(&back, 0x1030), Some(0x1030 + 6 - 0x10));
+        // Lazy entry with IBT: endbr64; push $0; bnd jmp .plt
+        let lazy = [
+            0xf3, 0x0f, 0x1e, 0xfa, 0x68, 0, 0, 0, 0, 0xf2, 0xe9, 0xe1, 0xff, 0xff, 0xff, 0x90,
+        ];
+        assert_eq!(got_jump(&lazy, 0x1030), None);
+        // PLT0: push GOT+8(%rip); jmp *GOT+16(%rip)
+        let plt0 = [
+            0xff, 0x35, 0xca, 0x2f, 0, 0, 0xff, 0x25, 0xcc, 0x2f, 0, 0, 0x0f, 0x1f, 0x40, 0,
+        ];
+        assert_eq!(got_jump(&plt0, 0x1020), None);
+    }
+
+    #[test]
+    fn plt_stub_names_are_demangled() {
+        assert_eq!(display_name("puts@plt"), "puts@plt");
+        assert_eq!(display_name("_ZN3foo3barEi@plt"), "foo::bar@plt");
+    }
+
     #[test]
     fn kallsyms() {
         let t = SymbolTable::from_kallsyms(
@@ -255,7 +454,7 @@ mod tests {
 
     #[test]
     fn lookup_and_split_parts() {
-        let t = SymbolTable::build(vec![
+        let t = table(&[
             (0x1000, 0x20, "foo", true),
             (0x1000, 0, "foo_alias", false),
             (0x1040, 0, "bar", true),
@@ -270,6 +469,7 @@ mod tests {
         );
         let cold = t.lookup(0x2004).unwrap();
         assert_eq!((cold.name.as_str(), cold.owner), ("foo.cold", 0x1000));
+        assert!(cold.cold && !t.lookup(0x1010).unwrap().cold);
         assert_eq!(t.name_at(0x1000), Some("foo"));
         assert_eq!(t.gap(0x1030), 0x1020..0x1040);
         assert_eq!(t.gap(0x800), 0..0x1000);
@@ -307,19 +507,22 @@ mod tests {
 
     #[test]
     fn a_split_part_without_its_parent_owns_itself() {
-        let t = SymbolTable::build(vec![(0x2000, 0x10, "bar.cold", false)]);
+        let t = table(&[(0x2000, 0x10, "bar.cold", false)]);
         assert_eq!(t.lookup(0x2000).unwrap().owner, 0x2000);
     }
 
     #[test]
     fn a_cold_part_of_a_partial_function_belongs_to_the_original() {
-        let t = SymbolTable::build(vec![
+        let t = table(&[
             (0x1000, 0x10, "foo", true),
             (0x2000, 0x10, "foo.part.0", false),
             (0x3000, 0x10, "foo.part.0.cold", false),
         ]);
         assert_eq!(t.lookup(0x2000).unwrap().owner, 0x1000);
         assert_eq!(t.lookup(0x3000).unwrap().owner, 0x1000);
+        // A partial function is called; only its cold part is not.
+        assert!(!t.lookup(0x2000).unwrap().cold);
+        assert!(t.lookup(0x3000).unwrap().cold);
     }
 
     #[test]

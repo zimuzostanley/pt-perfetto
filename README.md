@@ -174,7 +174,11 @@ The end-to-end test records `tests/e2e/callgraph.c` (threads calling known
 functions a known number of times while migrating between CPUs) and checks
 the decoded trace against what the program does: exact call counts, nesting
 across migrations, kernel entry points, that decoding in tiny units gives the
-same slices as the default, and `verify` against the system trace. It needs
+same slices as the default, and `verify` against the system trace. It also
+records `tests/e2e/gotchas.cc`, built with optimisation, whose control flow
+breaks call/return pairing (tail calls, PLT stubs, libc calling back,
+`longjmp`, C++ exceptions, a signal handler, a `swapcontext` coroutine), and
+checks the exact tree. It needs
 `trace_processor_shell` and `tracebox` on `PATH`, and root, because kernel
 tracing and the system trace do:
 

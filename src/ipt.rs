@@ -149,6 +149,10 @@ impl Event {
     pub fn async_branch(&self) -> (u64, u64) {
         (self.variant[0], self.variant[1])
     }
+    /// async_disabled: where the interrupt or exception was taken.
+    pub fn async_disabled_at(&self) -> u64 {
+        self.variant[0]
+    }
 }
 
 /// `pt_status_flag`

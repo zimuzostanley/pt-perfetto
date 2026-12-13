@@ -1,5 +1,5 @@
 #!/bin/sh
-# Records callgraph as root (needed for kernel tracing and for the system
+# Records callgraph and gotchas as root (needed for kernel tracing and for the system
 # trace): user code; user+kernel per task; user+kernel system-wide. For
 # run.sh to check:
 #   sudo TRACEBOX=/path/to/tracebox tests/e2e/record-root.sh OUT_DIR
@@ -25,6 +25,9 @@ for mode in user task system; do
   [ -n "$TRACEBOX" ] && set -- "$@" --tracebox "$TRACEBOX"
   # The program runs as the invoking user (record drops root for it).
   "$pt" record -o "$out/$mode/rec" "$@" -- "$out/$mode/callgraph" >/dev/null
+  c++ -O2 -g "$here/gotchas.cc" -o "$out/$mode/gotchas"
+  rm -rf "$out/$mode/gotchas-rec"
+  "$pt" record -o "$out/$mode/gotchas-rec" "$@" -- "$out/$mode/gotchas" >/dev/null
   chown -R "$user" "$out/$mode" "$pt"
 done
 echo "recorded to $out"

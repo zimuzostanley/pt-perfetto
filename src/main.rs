@@ -475,9 +475,9 @@ impl Report<'_> {
         }
         eprintln!("timing: {} stale after restart, {} unanchored groups, {} untimed runs, {} clamped (max {} ns)",
             t.stale, t.unanchored, t.untimed, t.clamped, t.max_clamp_ns);
-        eprintln!("stacks: returns by address {} / by function {} / as jump {} / from signal handlers {}; callers adopted {}; tail calls {}; out-of-order times {}",
-            s.ret_by_addr, s.ret_by_func, s.ret_as_jump, s.async_returns, s.callers_adopted, s.tail_calls, s.backward_ts);
-        eprintln!("restarts: resumed in place {}, deeper {}, elsewhere {}, in the scheduler {}; out-of-view traps {}; losses {} (returns into lost callers {})",
+        eprintln!("stacks: returns by address {} / by function {} / as jump {} / from signal handlers {}; callers adopted {}; tail calls {}; jumps into callers {}; out-of-order times {}",
+            s.ret_by_addr, s.ret_by_func, s.ret_as_jump, s.async_returns, s.callers_adopted, s.tail_calls, s.jumps_into_caller, s.backward_ts);
+        eprintln!("resumes (after a restart, or a kernel return elsewhere): in place {}, deeper {}, elsewhere {}, in the scheduler {}; out-of-view traps {}; losses {} (returns into lost callers {})",
             s.resumed_in_place, s.resumed_deeper, s.resumed_elsewhere, s.kernel_switches, s.out_of_view_traps, s.losses, s.ret_into_lost);
         eprintln!(
             "slices: {} written, {} shorter than --min-dur dropped",

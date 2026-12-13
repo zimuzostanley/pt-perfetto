@@ -1,5 +1,6 @@
 #!/bin/sh
-# End-to-end check: record callgraph under PT, decode, compare to ground truth.
+# End-to-end check: record callgraph and gotchas under PT, decode, compare to
+# ground truth.
 #   tests/e2e/run.sh [OUT_DIR [RECORD_ARGS..]]   (needs perf_event_paranoid <= 0)
 # RECORD_ARGS go to `pt-perfetto record`, e.g. `--scope both -a` (as root).
 # With REUSE=1, OUT_DIR/rec (recorded before, e.g. by record-root.sh) is
@@ -67,6 +68,21 @@ moved=$(paste -d, "$out/default.times" "$out/small-units.times" | awk -F, -v max
   END { print n + 0 }')
 if [ "$moved" -gt 0 ]; then
   echo "FAIL: decoding in small units moves $moved slices by more than 1us ($out)"
+  exit 1
+fi
+# Control flow that breaks call/return pairing (gotchas.cc): the exact tree.
+if [ "$REUSE" != 1 ]; then
+  c++ -O2 -g "$here/gotchas.cc" -o "$out/gotchas"
+  rm -rf "$out/gotchas-rec"
+  "$pt" record -o "$out/gotchas-rec" "$@" -- "$out/gotchas" >/dev/null
+fi
+"$pt" decode "$out/gotchas-rec" --min-dur 0 2>"$out/gotchas-decode.log" || [ $? -eq 3 ] ||
+  { cat "$out/gotchas-decode.log"; exit 1; }
+"$tp" -q "$here/check-gotchas.sql" "$out/gotchas-rec/trace.pftrace.gz" >"$out/gotchas-check.txt" 2>>"$out/tp.log" ||
+  { cat "$out/tp.log"; exit 1; }
+if [ "$(wc -l <"$out/gotchas-check.txt")" -gt 1 ]; then
+  cat "$out/gotchas-decode.log" "$out/gotchas-check.txt"
+  echo "FAIL: gotchas ($out)"
   exit 1
 fi
 echo "ok ($out)"

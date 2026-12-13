@@ -130,8 +130,11 @@ end = Next | Call{ret} | Ret | Syscall{ret} | Interrupt{ret} | Iret
 
 `FuncKey = (binary, function start)`: a symbol start, or for code without
 symbols the address that entered it (such code spans the gap between the
-functions with symbols around it, e.g. a PLT stub). `.cold`/`.part.N` symbols
-map to their parent.
+functions with symbols around it). `.cold`/`.part.N` symbols map to their
+parent. A symbol without a size ends at the next symbol or the end of its
+section. PLT stubs are named `foo@plt` from the dynamic relocation of the GOT
+slot they jump through (for an ifunc, the exported ifunc at the resolver).
+Inlined functions are not shown: the trace has no event for entering one.
 
 ### Timing
 
@@ -147,10 +150,21 @@ more internal overflows for no better timing.
 
 - CALL pushes (callee, ret_addr). RET pops to the frame whose ret_addr
   matches; else to the nearest frame in the target function (longjmp, unwind).
-- A jump into another function replaces the top frame (tail call).
-- A clean restart (syscall, interrupt, switch) keeps the stack. Resuming in a
-  deeper frame's function closes the frames above it; resuming somewhere
-  else pushes an asynchronous frame (a signal handler).
+- A jump into another function replaces the top frame (tail call), unless it
+  lands inside (not at the entry of) the function of a frame further down:
+  then it pops to that frame (glibc's longjmp and exception landing pads are
+  jumps). Entries are only ever called or jumped to, never returned to.
+- A RET that matches nothing, landing on a function entry or out of a frame
+  whose caller we know, is a jump in disguise (`push addr; ret`, retpolines,
+  `swapcontext`): the target replaces the top frame. A coroutine resumed this
+  way shows as a new slice under whoever resumed it; switching back returns
+  to the resumer's frame by address.
+- A clean restart (syscall, interrupt, switch) keeps the stack. Resuming
+  where the kernel was entered continues there (the branch that led there
+  completed); in a deeper frame's function closes the frames above it;
+  somewhere else pushes an asynchronous frame (a signal handler). A return
+  from the kernel to somewhere other than where it was entered (signal
+  delivery, `rt_sigreturn`) is placed the same way.
 - An unmatched RET out of an asynchronous frame is the handler returning into
   the sigreturn trampoline, which replaces it until the interrupted code
   resumes. An unmatched RET out of the bottom frame adopts the caller. If tracing

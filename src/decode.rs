@@ -459,6 +459,13 @@ impl<'a> Worker<'a> {
             }
             ipt::ev::DISABLED | ipt::ev::ASYNC_DISABLED | ipt::ev::STOP => {
                 out.flush();
+                let at = ev.async_disabled_at();
+                if ev.kind == ipt::ev::ASYNC_DISABLED && at != 0 && !crate::addrspace::is_kernel(at)
+                {
+                    // An interrupt or exception taken in user code, into the
+                    // untraced kernel (user-only tracing).
+                    out.interrupted(at, stats);
+                }
                 out.push(Element {
                     ts,
                     item: Item::Pause,
@@ -507,6 +514,10 @@ struct Resolved {
     func: Option<FuncKey>,
     /// Key of `range.start`.
     base: FuncKey,
+    /// `range.start` is where `func` is entered: a function's start, or a
+    /// split-off part's that is called or jumped to (`foo.part.0`, not
+    /// `foo.cold`, which holds code reached from inside `foo`).
+    entered_at_start: bool,
 }
 
 /// Accumulates blocks into elements and runs into timed chunks.
@@ -732,14 +743,14 @@ impl<'a> Builder<'a> {
     /// mostly stay in one function, so the last answer is reused.
     fn resolve(&mut self, ip: u64, stats: &mut Stats) -> (Option<FuncKey>, FuncKey, Range<u64>) {
         let at = |f: &Resolved| {
-            (
-                f.func,
-                FuncKey {
+            let entry = match f.func {
+                Some(func) if f.entered_at_start && ip == f.range.start => func,
+                _ => FuncKey {
                     bin: f.base.bin,
                     addr: f.base.addr + (ip - f.range.start),
                 },
-                f.range.clone(),
-            )
+            };
+            (f.func, entry, f.range.clone())
         };
         if let Some(f) = self
             .last_func
@@ -768,6 +779,7 @@ impl<'a> Builder<'a> {
                     range: lo..lo + (s.end - s.start),
                     func: Some(FuncKey { bin, addr: s.owner }),
                     base: FuncKey { bin, addr: s.start },
+                    entered_at_start: !s.cold,
                 }
             }
             None => Resolved {
@@ -785,6 +797,7 @@ impl<'a> Builder<'a> {
                     bin,
                     addr: hit.elf_addr - (ip - hit.map.start),
                 },
+                entered_at_start: false,
             },
         };
         let r = at(&f);
