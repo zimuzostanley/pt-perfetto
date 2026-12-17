@@ -184,11 +184,13 @@ tracing and the system trace do:
 
 ```sh
 sudo TRACEBOX=$(command -v tracebox) tests/e2e/record-root.sh out
-for mode in user task system; do REUSE=1 tests/e2e/run.sh out/$mode; done
+for d in out/*-*; do REUSE=1 tests/e2e/run.sh $d; done
 ```
 
-`user` traces user code, `task` user and kernel code of the program's
-threads, `system` user and kernel code of every task (`-a`).
+That records every mode: `SCOPE-TARGET`, with scope `user`, `kernel` or
+`both` (`--scope`), and target `task` (the program's threads) or `system`
+(every task, `-a`). With kernel code only, the check is that each worker
+makes its syscalls, and gotchas.cc is not checked.
 
 ## License
 

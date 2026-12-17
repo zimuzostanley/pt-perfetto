@@ -20,8 +20,12 @@ if [ "$REUSE" != 1 ]; then
 fi
 # Exit code 3 (suspicious) is judged by the checks below, with the report kept.
 "$pt" decode "$out/rec" --min-dur 0 2>"$out/decode.log" || [ $? -eq 3 ] || { cat "$out/decode.log"; exit 1; }
-"$tp" -q "$here/check.sql" "$out/rec/trace.pftrace.gz" >"$out/check.txt" 2>"$out/tp.log" || { cat "$out/tp.log"; exit 1; }
-if [ -d "$out/rec/pt.data/kcore_dir" ]; then
+# Kernel code only (--scope kernel): no user functions to check.
+kernel_only=$(grep -qx 'scope: Kernel' "$out/rec/meta.txt" && echo 1 || true)
+check=check.sql
+[ -n "$kernel_only" ] && check=check-kernel-only.sql
+"$tp" -q "$here/$check" "$out/rec/trace.pftrace.gz" >"$out/check.txt" 2>"$out/tp.log" || { cat "$out/tp.log"; exit 1; }
+if [ -d "$out/rec/pt.data/kcore_dir" ] && [ -z "$kernel_only" ]; then
   "$tp" -q "$here/check-kernel.sql" "$out/rec/trace.pftrace.gz" >"$out/check-kernel.txt" 2>>"$out/tp.log" ||
     { cat "$out/tp.log"; exit 1; }
   tail -n +2 "$out/check-kernel.txt" >>"$out/check.txt"
@@ -70,7 +74,12 @@ if [ "$moved" -gt 0 ]; then
   echo "FAIL: decoding in small units moves $moved slices by more than 1us ($out)"
   exit 1
 fi
-# Control flow that breaks call/return pairing (gotchas.cc): the exact tree.
+# Control flow that breaks call/return pairing (gotchas.cc): the exact tree,
+# of user functions.
+if [ -n "$kernel_only" ]; then
+  echo "ok ($out)"
+  exit 0
+fi
 if [ "$REUSE" != 1 ]; then
   c++ -O2 -g "$here/gotchas.cc" -o "$out/gotchas"
   rm -rf "$out/gotchas-rec"
