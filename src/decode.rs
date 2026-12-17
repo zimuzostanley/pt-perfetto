@@ -442,7 +442,17 @@ impl<'a> Worker<'a> {
         out: &mut Builder,
         stats: &mut Stats,
     ) {
-        let ts = if ev.has_tsc() { ev.tsc } else { 0 };
+        // An event's time is libipt's clock when it was queued, which is never
+        // later than its clock now unless that clock was since corrected
+        // backwards: its estimate ran ahead (e.g. across a deep C-state, more
+        // so with CYC) and the next timing packet (after an overflow, a TSC)
+        // set it back. The corrected time is the right one; the overestimate
+        // would hold every later element of the unit at it.
+        let ts = match (ev.has_tsc(), dec.time()) {
+            (false, _) => 0,
+            (true, Some(now)) => ev.tsc.min(now),
+            (true, None) => ev.tsc,
+        };
         if ts != 0 {
             out.last_tsc = ts;
         }

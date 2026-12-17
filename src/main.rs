@@ -30,7 +30,7 @@ pt-perfetto: Intel PT function-call slices merged into a Perfetto trace
 
 usage:
   pt-perfetto record [-o DIR] [--scope user|kernel|both] [--syscalls on|off] [--duration SECS]
-                     [--aux SIZE] [--tracebox PATH]
+                     [--aux SIZE] [--cyc on|off] [--tracebox PATH]
                      (-p PID[,PID..] | -t TID[,TID..] | [-a] [-- COMMAND [ARGS..]])
   pt-perfetto decode DIR [-o OUT.pftrace[.gz]] [--min-dur DUR] [-j THREADS]
   pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
@@ -41,7 +41,10 @@ record   traces user code (default), kernel code or both, of the given tasks or,
          (default ./pt-trace): pt.data, system.pftrace, clock.txt, vdso.so, saved/
          (as root: copies of binaries that tasks run but that are deleted or in a
          container). The system trace records syscalls unless kernel code is traced
-         (which shows them); --syscalls overrides that.
+         (which shows them); --syscalls overrides that. Timing is cycle-accurate (CYC
+         packets) where the CPU supports it: times between timing packets follow
+         execution instead of being spread by instruction count. --cyc off saves trace
+         bandwidth, and the risk of overflows that comes with it.
 decode   writes OUT (default DIR/trace.pftrace.gz; gzipped if it ends in .gz) and a
          pprof profile (OUT with .pftrace[.gz] replaced by .pb.gz) with exact call
          counts and self time. --min-dur
@@ -114,6 +117,7 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
     let mut out = PathBuf::from("pt-trace");
     let (mut target, mut duration, mut aux, mut tracebox) = (None, None, "64M".to_string(), None);
     let (mut scope, mut system_wide, mut syscalls) = (record::Scope::User, false, None);
+    let mut cyc = None;
     while let Some(arg) = a.next() {
         match arg {
             "-o" => out = a.value(arg)?.into(),
@@ -144,6 +148,13 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
                 })
             }
             "-a" => system_wide = true,
+            "--cyc" => {
+                cyc = Some(match a.value(arg)? {
+                    "on" => true,
+                    "off" => false,
+                    v => bail!("usage: --cyc: want on or off, got {v}"),
+                })
+            }
             "--" => target = Some(record::Target::Command(a.remaining())),
             _ => bail!("usage: unknown argument {arg}"),
         }
@@ -166,6 +177,7 @@ fn parse_record(args: &[String]) -> Result<record::Options> {
         scope,
         system_wide,
         syscalls: syscalls.unwrap_or(!scope.traces_kernel()),
+        cyc,
     })
 }
 

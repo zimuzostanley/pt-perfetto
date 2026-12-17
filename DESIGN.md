@@ -19,7 +19,7 @@ pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 
 | file             | content                                                              |
 |------------------|----------------------------------------------------------------------|
-| `pt.data`        | `perf record --buildid-mmap -e intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/{u,k,}`, per-cpu AUX buffers; with kernel tracing a directory that also holds `kcore_dir/` (the kernel's code and kallsyms) |
+| `pt.data`        | `perf record --buildid-mmap -e intel_pt/cyc=1,mtc=1,mtc_period=3,tsc=1,noretcomp=1/{u,k,}` (`cyc=0` with `--cyc off`, or where the CPU has no CYC), per-cpu AUX buffers; with kernel tracing a directory that also holds `kcore_dir/` (the kernel's code and kallsyms) |
 | `system.pftrace` | Perfetto: sched switch/waking, thread state, syscalls (by default only without kernel tracing, which shows them; `--syscalls on|off`), irq, cpufreq, idle, rss_stat, process memory; streamed to disk every second |
 | `clock.txt`      | (tsc, boottime_ns) pairs sampled before and after recording         |
 | `vdso.so`        | this kernel's vdso image                                             |
@@ -144,8 +144,18 @@ time. Elements sharing a raw time are spread linearly by instruction count up
 to the next distinct raw time. After a restart the raw time is stale until the
 next timing packet; those elements take the first fresh time. tsc -> ns is a
 linear fit of `clock.txt` (BOOTTIME). Times are clamped non-decreasing within
-a unit; clamps are counted. No CYC packets: on trace_processor they caused 7x
-more internal overflows for no better timing.
+a unit; clamps are counted. CYC packets are on by default (`record --cyc off`
+turns them off): libipt then refines the raw time between MTCs by cycle
+count, calibrated against MTCs and following frequency changes (CBR packets),
+so fewer elements share one raw time, and the shares follow execution, stalls
+included. They add trace bandwidth: more risk of internal overflows.
+
+libipt's estimate can run ahead (e.g. across a deep C-state) and be set back by
+the next timing packet. An event (e.g. an overflow) stamped with the
+overestimate would hold every later element of the unit at it (the clamp), so
+an event's time is capped at libipt's clock when it is delivered. Without CYC,
+a stretch with no timing packets at all (the CPU stopped, e.g. in SMM) is
+indistinguishable from slow code: the elements before it are spread over it.
 
 ### Call stacks
 

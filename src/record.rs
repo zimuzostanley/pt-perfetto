@@ -45,6 +45,10 @@ impl Scope {
         self != Scope::User
     }
 
+    pub fn traces_user(self) -> bool {
+        self != Scope::Kernel
+    }
+
     /// perf event modifier: user only, kernel only, or (no modifier) both.
     fn modifier(self) -> &'static str {
         match self {
@@ -63,6 +67,8 @@ pub struct Options {
     pub system_wide: bool,
     /// Syscalls in the system trace. Kernel tracing shows them itself.
     pub syscalls: bool,
+    /// Cycle-accurate timing (CYC packets); by default on where supported.
+    pub cyc: Option<bool>,
     pub duration: Option<f64>,
     /// AUX buffer per cpu, in perf's size syntax (e.g. "64M").
     pub aux_size: String,
@@ -70,10 +76,17 @@ pub struct Options {
 }
 
 /// PT config: MTC + TSC timing, and no return compression (which permanently
-/// desyncs the return stack after any gap). No CYC packets: on trace_processor
-/// workloads they caused 7x more overflows (97 vs 13) for no better timing,
-/// as decode interpolates between MTCs by instruction count.
-const PT_CONFIG: &str = "intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/";
+/// desyncs the return stack after any gap). With `cyc`, also CYC packets
+/// (cycle counts) between MTCs, so the time between MTCs follows execution
+/// (stalls included) rather than being spread by instruction count; they add
+/// trace bandwidth, and so risk of overflows.
+fn pt_config(scope: Scope, cyc: bool) -> String {
+    format!(
+        "intel_pt/cyc={},mtc=1,mtc_period=3,tsc=1,noretcomp=1/{}",
+        cyc as u8,
+        scope.modifier()
+    )
+}
 
 /// The record directory's description of how it was recorded, for decode.
 pub const META: &str = "meta.txt";
@@ -84,12 +97,26 @@ pub const SAVED_DIR: &str = "saved";
 
 pub fn record(opts: &Options) -> Result<()> {
     preflight(opts)?;
+    let cyc = match (opts.cyc, pt_cap("psb_cyc")) {
+        (Some(true), false) => {
+            bail!("--cyc on: this CPU's Intel PT has no cycle-accurate mode (CYC packets)")
+        }
+        (None, false) => {
+            eprintln!(
+                "note: this CPU's Intel PT has no CYC packets; timing between MTCs is interpolated"
+            );
+            false
+        }
+        (cyc, supported) => cyc.unwrap_or(supported),
+    };
     fs::create_dir_all(&opts.out).context(|| format!("create {}", opts.out.display()))?;
     let dir = &opts.out;
 
     let mut clock = sample_clock();
     dump_vdso(&dir.join("vdso.so"))?;
-    save_unreachable(&dir.join(SAVED_DIR), &opts.target, opts.system_wide);
+    if opts.scope.traces_user() {
+        save_unreachable(&dir.join(SAVED_DIR), &opts.target, opts.system_wide);
+    }
     let tracebox = match find_tracebox(opts.tracebox.as_deref()) {
         Some(path) => Some(start_tracebox(&path, dir, opts.syscalls)?),
         None => {
@@ -100,7 +127,7 @@ pub fn record(opts: &Options) -> Result<()> {
         }
     };
 
-    let result = run_perf(opts);
+    let result = run_perf(opts, cyc);
 
     clock.extend(sample_clock());
     if let Some(tb) = tracebox {
@@ -112,9 +139,10 @@ pub fn record(opts: &Options) -> Result<()> {
     });
     write_file(&dir.join("clock.txt"), clock_txt)?;
     let mut meta = format!(
-        "args: {}\nscope: {:?}\n",
+        "args: {}\nscope: {:?}\ncyc: {}\n",
         std::env::args().collect::<Vec<_>>().join(" "),
-        opts.scope
+        opts.scope,
+        if cyc { "on" } else { "off" }
     );
     if opts.system_wide {
         meta += META_SYSTEM_WIDE;
@@ -149,11 +177,17 @@ fn preflight(opts: &Options) -> Result<()> {
     Ok(())
 }
 
-fn perf_command(opts: &Options) -> Command {
+/// Whether the Intel PT PMU has capability `cap`.
+fn pt_cap(cap: &str) -> bool {
+    fs::read_to_string(format!("/sys/bus/event_source/devices/intel_pt/caps/{cap}"))
+        .is_ok_and(|v| v.trim() == "1")
+}
+
+fn perf_command(opts: &Options, cyc: bool) -> Command {
     let mut perf = Command::new("perf");
     // Build-ids in the mmap records identify every mapped file exactly.
     perf.args(["record", "-q", "-N", "--buildid-mmap", "-e"])
-        .arg(format!("{PT_CONFIG}{}", opts.scope.modifier()))
+        .arg(pt_config(opts.scope, cyc))
         .arg("-m")
         .arg(format!(",{}", opts.aux_size))
         .arg("-o")
@@ -168,8 +202,8 @@ fn perf_command(opts: &Options) -> Command {
     perf
 }
 
-fn run_perf(opts: &Options) -> Result<()> {
-    let mut perf = perf_command(opts);
+fn run_perf(opts: &Options, cyc: bool) -> Result<()> {
+    let mut perf = perf_command(opts, cyc);
     match &opts.target {
         Target::Pids(p) => {
             perf.args(["-p", p]);
@@ -782,6 +816,16 @@ mod tests {
         assert!(!reachable(line(ino + 1, "")));
         assert!(!reachable(line(ino, "/missing")));
         assert!(!reachable(line(ino, " (deleted)")));
+    }
+
+    #[test]
+    fn cyc_is_optional() {
+        assert_eq!(
+            pt_config(Scope::Both, false),
+            "intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/"
+        );
+        assert!(pt_config(Scope::User, true).starts_with("intel_pt/cyc=1,"));
+        assert!(pt_config(Scope::User, true).ends_with("/u"));
     }
 
     #[test]
