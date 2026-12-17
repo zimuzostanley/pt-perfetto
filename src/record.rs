@@ -75,14 +75,15 @@ pub struct Options {
     pub tracebox: Option<PathBuf>,
 }
 
-/// PT config: MTC + TSC timing, and no return compression (which permanently
-/// desyncs the return stack after any gap). With `cyc`, also CYC packets
+/// PT config: MTC + TSC timing, with return compression (a return to the
+/// address after its call is one TNT bit; the CPU forgets its calls at each
+/// PSB, so a gap cannot desync the decoder for long). With `cyc`, also CYC packets
 /// (cycle counts) between MTCs, so the time between MTCs follows execution
 /// (stalls included) rather than being spread by instruction count; they add
 /// trace bandwidth, and so risk of overflows.
 fn pt_config(scope: Scope, cyc: bool) -> String {
     format!(
-        "intel_pt/cyc={},mtc=1,mtc_period=3,tsc=1,noretcomp=1/{}",
+        "intel_pt/cyc={},mtc=1,mtc_period=3,tsc=1/{}",
         cyc as u8,
         scope.modifier()
     )
@@ -822,7 +823,7 @@ mod tests {
     fn cyc_is_optional() {
         assert_eq!(
             pt_config(Scope::Both, false),
-            "intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1,noretcomp=1/"
+            "intel_pt/cyc=0,mtc=1,mtc_period=3,tsc=1/"
         );
         assert!(pt_config(Scope::User, true).starts_with("intel_pt/cyc=1,"));
         assert!(pt_config(Scope::User, true).ends_with("/u"));

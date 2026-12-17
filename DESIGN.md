@@ -19,7 +19,7 @@ pt-perfetto verify DIR|TRACE.pftrace.gz [--tp trace_processor_shell]
 
 | file             | content                                                              |
 |------------------|----------------------------------------------------------------------|
-| `pt.data`        | `perf record --buildid-mmap -e intel_pt/cyc=1,mtc=1,mtc_period=3,tsc=1,noretcomp=1/{u,k,}` (`cyc=0` with `--cyc off`, or where the CPU has no CYC), per-cpu AUX buffers; with kernel tracing a directory that also holds `kcore_dir/` (the kernel's code and kallsyms) |
+| `pt.data`        | `perf record --buildid-mmap -e intel_pt/cyc=1,mtc=1,mtc_period=3,tsc=1/{u,k,}` (`cyc=0` with `--cyc off`, or where the CPU has no CYC), per-cpu AUX buffers; with kernel tracing a directory that also holds `kcore_dir/` (the kernel's code and kallsyms) |
 | `system.pftrace` | Perfetto: sched switch/waking, thread state, syscalls (by default only without kernel tracing, which shows them; `--syscalls on|off`), irq, cpufreq, idle, rss_stat, process memory; streamed to disk every second |
 | `clock.txt`      | (tsc, boottime_ns) pairs sampled before and after recording         |
 | `vdso.so`        | this kernel's vdso image                                             |
