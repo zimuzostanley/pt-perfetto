@@ -49,7 +49,9 @@ select 'no PLT stubs', count(*) from t where name glob '*@plt' having count(*) =
 union all
 select 'trace loss markers', count(*) from slice s
 join track tr on s.track_id = tr.id
-join args a on a.arg_set_id = s.arg_set_id and a.key = 'debug.threads'
+-- Per cause: debug.<cause>.threads. CPU stops lose nothing.
+join args a on a.arg_set_id = s.arg_set_id and a.key glob 'debug.*.threads'
+  and a.key not in ('debug.smi_or_unknown.threads', 'debug.frequency_change.threads')
 where tr.name = 'Intel PT trace loss'
   and exists (select 1 from t where ', ' || a.string_value || ', ' glob '*, ' || t.tid || ', *')
 having count(*) > 0;

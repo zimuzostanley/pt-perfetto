@@ -107,6 +107,8 @@ pub struct Timer {
     /// Raw and converted time of the last finished element.
     finished_raw: u64,
     prev_ns: u64,
+    /// Where untimed elements go when nothing before them was timed.
+    start_ns: u64,
     pub stats: Stats,
 }
 
@@ -118,8 +120,16 @@ impl Timer {
             stale_value: None,
             finished_raw: 0,
             prev_ns: 0,
+            start_ns: 0,
             stats: Stats::default(),
         }
+    }
+
+    /// Untimed elements with nothing timed before them go at `ns` (about
+    /// where their data starts) rather than at 0.
+    pub fn starting_at(mut self, ns: u64) -> Timer {
+        self.start_ns = ns;
+        self
     }
 
     /// After a restart the decoder still reports the time from before the gap
@@ -141,11 +151,18 @@ impl Timer {
 
     /// Converts observed elements to boottime ns. `next_raw` is the raw time
     /// of the element that follows (the anchor for the last group), if any.
-    pub fn finish(&mut self, elems: &mut [Element], next_raw: Option<u64>) {
+    /// Returns false if nothing in them is timed: all get the previous time
+    /// (or the start time, before any).
+    pub fn finish(&mut self, elems: &mut [Element], next_raw: Option<u64>) -> bool {
         if !fill_unknown(elems, next_raw.unwrap_or(0), self.finished_raw) {
             self.stats.untimed += 1;
-            elems.iter_mut().for_each(|e| e.ts = self.prev_ns);
-            return;
+            let ns = if self.prev_ns != 0 {
+                self.prev_ns
+            } else {
+                self.start_ns
+            };
+            elems.iter_mut().for_each(|e| e.ts = ns);
+            return false;
         }
         self.finished_raw = elems.last().map_or(self.finished_raw, |e| e.ts);
         interpolate(elems, next_raw, &mut self.stats);
@@ -158,6 +175,7 @@ impl Timer {
             self.prev_ns = self.prev_ns.max(ns);
             e.ts = self.prev_ns;
         }
+        true
     }
 }
 
@@ -321,6 +339,20 @@ mod tests {
         let mut s = Stats::default();
         assign(&mut e, &identity(), &mut s);
         assert_eq!(s.untimed, 1);
+    }
+
+    #[test]
+    fn untimed_run_with_nothing_timed_before_goes_at_the_start() {
+        let mut t = Timer::new(identity()).starting_at(500);
+        let mut untimed = vec![code(0, 1), code(0, 1)];
+        assert!(!t.finish(&mut untimed, None));
+        assert_eq!(times(&untimed), [500, 500]);
+        // After a timed run, unknown times take its last time.
+        let mut timed = vec![code(700, 1)];
+        assert!(t.finish(&mut timed, None));
+        let mut unknown = vec![code(0, 1)];
+        assert!(t.finish(&mut unknown, None));
+        assert_eq!(times(&unknown), [700]);
     }
 
     #[test]

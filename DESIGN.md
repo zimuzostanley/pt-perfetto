@@ -157,6 +157,25 @@ an event's time is capped at libipt's clock when it is delivered. Without CYC,
 a stretch with no timing packets at all (the CPU stopped, e.g. in SMM) is
 indistinguishable from slow code: the elements before it are spread over it.
 
+With CYC, such stops are found (`ipt::stopped`, a pass over each unit's
+packets): between crystal-clock readings (MTCs, and the TMA after a TSC, which
+is where a stop usually ends) the time that passed is compared with the time
+the CYC packets account for at the last CBR's frequency; at least 1 us more is
+a stop. Readings are compared only while tracing is on (MTCs and CYCs go on
+while it is off, e.g. in the kernel when tracing user code); tracing going
+off or on, and overflows, restart the comparison. Perf turning PT off at a
+task switch leaves nothing in the trace, and turning it on again sends TSC,
+TMA and CBR as a stop does: a stop whose next packet of code is a TIP.PGE is
+that, not a stop. MTCs carry 8 bits of the crystal clock, so a stop of 256
+MTC ticks or more is measured short by multiples of that (it is still found
+unless it is nearly exactly a multiple). The decoder marks a stop at the jump of libipt's clock
+that takes its time (libipt reads ahead, so that comes a little after the
+stop's packet, and by the third reading after it), from the reading before
+the jump. In the idle task the core stops in C-states and that is not marked.
+A stop followed by a CBR with a new ratio is a frequency change; others are
+most likely SMIs (or an I/O-port delay: `out` to port 0x80 stalls the core
+too). Nothing is lost: the thread's slices go on across the stop.
+
 ### Call stacks
 
 - CALL pushes (callee, ret_addr). RET pops to the frame whose ret_addr
@@ -210,10 +229,21 @@ tasks: a named track) and a child track named like the thread for the slices,
 set as the sequence's default track (the system trace's syscall slices are on
 the thread track; kernel slices would interleave with them), interned
 `EventName`s, categories `user` / `kernel`, and an "Intel PT trace loss" track:
-one slice per stretch of time with lost data (on any thread; overlapping losses
-merged), from the last traced time before the gap to the first after it, named
-by cause (overflow, AUX buffer full, AUX data missing, decode error), with the
-threads and details in its args. Serialized `Trace` messages concatenate, so
+one row of slices, one per stretch of time with something missing or not as
+traced (on any thread or cpu; overlapping ones merged), named by the worst
+kind in it. Its args: `causes`, and per cause `<cause>.threads`, `.cpus`,
+`.count` and `.detail` (so a thread that only stopped is not listed as having
+lost data where the stop overlaps another thread's loss):
+
+| name | causes |
+|---|---|
+| `data_loss` | `overflow` (the cpu's PT buffer), `aux_buffer_full` (perf's), `aux_data_missing`, `perf_records_lost` (sideband: mmaps, switches) |
+| `not_decoded` | `decode_error` (libipt's message in `detail`), `unsynced_bytes` (skipped before a unit's first PSB) |
+| `dropped` | `unattributed_run` (code of no known thread: not shown), `untimed_run` (no timing: shown at the time before) |
+| `cpu_stopped` | `smi_or_unknown`, `frequency_change` (see Timing; nothing lost) |
+
+A loss on a thread runs from the last traced time before the gap to the first
+after it. Serialized `Trace` messages concatenate, so
 merge = system trace bytes + PT packets. Gzip output is independent 4 MiB gzip
 members compressed in parallel (a valid gzip file). Written to `.tmp`, renamed
 on success.

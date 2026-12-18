@@ -289,6 +289,28 @@ impl Sink for Sinks {
     }
 }
 
+/// Loss marks for perf's LOST records (sideband records it dropped), at
+/// their time (perf clock, converted by `ns`) on their cpu. Records without a
+/// time cannot be placed; the report still counts them.
+fn lost_records<'a>(
+    perf: &'a perf::PerfData,
+    ns: impl Fn(u64) -> u64 + 'a,
+) -> impl Iterator<Item = stack::LossMark> + 'a {
+    perf.records.iter().filter_map(move |r| match r.event {
+        perf::Event::Lost { count } if r.id.time != 0 => {
+            let at = ns(r.id.time);
+            Some(stack::LossMark {
+                begin: at,
+                end: at,
+                tid: None,
+                cpu: Some(r.id.cpu as i32),
+                loss: stack::Loss::RecordsLost(count),
+            })
+        }
+        _ => None,
+    })
+}
+
 fn run_decode(o: &DecodeOptions) -> Result<u8> {
     let t0 = Instant::now();
     let perf = perf::PerfData::open(&o.dir.join("pt.data"))?;
@@ -355,7 +377,7 @@ fn run_decode(o: &DecodeOptions) -> Result<u8> {
     let (dstats, tstats, sstats, profile) = std::thread::scope(|scope| {
         let trace = &mut trace;
         let writer = scope.spawn(move || rx.iter().flatten().for_each(|e| trace.apply(&e)));
-        let (dstats, tstats) = pipeline::decode(&cx, streams, o.threads, |chunk| {
+        let (dstats, tstats, marks) = pipeline::decode(&cx, streams, o.threads, |chunk| {
             let b = builders.entry(chunk.tid).or_insert_with(|| {
                 let pid = space.pid_of(chunk.tid);
                 let execs = space.execs(pid).map(|t| clock.ns(time_conv.ns_to_tsc(t)));
@@ -372,6 +394,12 @@ fn run_decode(o: &DecodeOptions) -> Result<u8> {
             let b = builders.get_mut(&tid).unwrap();
             b.finish(&mut sinks);
             sstats.add(&b.stats);
+        }
+        for m in marks
+            .into_iter()
+            .chain(lost_records(&perf, |t| clock.ns(time_conv.ns_to_tsc(t))))
+        {
+            sinks.send(writer::Event::Mark(m));
         }
         sinks.flush();
         let Sinks {
@@ -392,12 +420,9 @@ fn run_decode(o: &DecodeOptions) -> Result<u8> {
     let lost_records = perf
         .records
         .iter()
-        .map(|r| {
-            if let perf::Event::Lost { count } = r.event {
-                count
-            } else {
-                0
-            }
+        .map(|r| match r.event {
+            perf::Event::Lost { count } => count,
+            _ => 0,
         })
         .sum();
     let report = Report {
@@ -468,6 +493,13 @@ impl Report<'_> {
         );
         eprintln!("decoded: {} instructions, {} blocks, {} elements, {} runs ({} attributed by switch time ({} of them started after __switch_to), {} switches in kernel code, {} unattributed, {} execs inside a run); {} overflows, {} blocks outside any mapping",
             d.insns, d.blocks, d.elements, d.runs, d.attributed_by_time, d.after_switch, d.switches, d.unattributed_runs, d.execs_in_run, d.overflows, d.unresolved_ips);
+        if d.cpu_stops > 0 {
+            eprintln!(
+                "cpu stopped (time without cycles outside the idle task; SMI or frequency change): {} times, {:.1} us in all",
+                d.cpu_stops,
+                d.cpu_stopped_ns as f64 / 1e3
+            );
+        }
         if !d.errors.is_empty() {
             let errs: Vec<String> = d
                 .errors

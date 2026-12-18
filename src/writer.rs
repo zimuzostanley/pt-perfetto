@@ -4,7 +4,7 @@
 
 use crate::addrspace::{AddrSpace, FuncKey};
 use crate::proto::Encoder;
-use crate::stack::{Loss, Sink, Slice};
+use crate::stack::{Loss, LossMark, Sink, Slice};
 use crate::util::FastMap;
 use crate::util::{Context, Result};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
@@ -28,6 +28,7 @@ const LOSS_SEQUENCE: u64 = 0x5054_0000;
 const THREAD_UUID_BASE: u64 = 0x5054_0000_0000_0000;
 const PT_TRACK_UUID_BASE: u64 = 0x5055_0000_0000_0000;
 const LOSS_TRACK_UUID: u64 = 0x5054_FFFF_FFFF_FFFF;
+const LOSS_TRACK_NAME: &str = "Intel PT trace loss";
 
 /// Field numbers in perfetto's trace protos (protos/perfetto/trace/).
 mod field {
@@ -75,6 +76,7 @@ mod field {
     pub mod annotation {
         pub const STRING_VALUE: u32 = 6;
         pub const NAME: u32 = 10;
+        pub const DICT_ENTRIES: u32 = 11;
     }
 }
 use field::{annotation, event, interned, packet, thread, track};
@@ -112,7 +114,7 @@ pub struct TraceWriter<'a> {
     pub slices: u64,
     pub dropped_short: u64,
     /// Written at the end, merged where they overlap.
-    losses: Vec<Lost>,
+    losses: Vec<LossMark>,
 }
 
 impl<'a> TraceWriter<'a> {
@@ -154,14 +156,15 @@ impl<'a> TraceWriter<'a> {
             p.uint(packet::SEQUENCE_FLAGS, SEQ_INCREMENTAL_STATE_CLEARED);
             p.message(packet::TRACK_DESCRIPTOR, |t| {
                 t.uint(track::UUID, LOSS_TRACK_UUID)
-                    .str(track::NAME, "Intel PT trace loss");
+                    .str(track::NAME, LOSS_TRACK_NAME);
             });
         });
         Ok(tw)
     }
 
-    /// The loss track: one slice per stretch of time with data lost (on any
-    /// thread), named by cause; threads and details in its args.
+    /// The loss track: one slice per stretch of time with something missing
+    /// or not as traced (on any thread or cpu), named by its worst kind. Args:
+    /// `causes`, and per cause its `threads`, `cpus`, `count` and `detail`.
     fn write_losses(&mut self) {
         for m in merge_losses(std::mem::take(&mut self.losses)) {
             self.packet(LOSS_SEQUENCE, |p| {
@@ -169,15 +172,28 @@ impl<'a> TraceWriter<'a> {
                 p.message(packet::TRACK_EVENT, |e| {
                     e.uint(event::TYPE, SLICE_BEGIN)
                         .uint(event::TRACK_UUID, LOSS_TRACK_UUID)
-                        .str(event::NAME, &m.name);
-                    for (key, value) in [
-                        ("threads", &m.threads),
-                        ("losses", &m.count.to_string()),
-                        ("detail", &m.detail),
-                    ] {
+                        .str(event::NAME, m.name);
+                    let causes: Vec<&str> = m.causes.iter().map(|c| c.cause).collect();
+                    e.message(event::DEBUG_ANNOTATIONS, |a| {
+                        a.str(annotation::NAME, "causes")
+                            .str(annotation::STRING_VALUE, &causes.join(", "));
+                    });
+                    for c in &m.causes {
                         e.message(event::DEBUG_ANNOTATIONS, |a| {
-                            a.str(annotation::NAME, key)
-                                .str(annotation::STRING_VALUE, value);
+                            a.str(annotation::NAME, c.cause);
+                            for (key, value) in [
+                                ("threads", &c.threads),
+                                ("cpus", &c.cpus),
+                                ("count", &c.count.to_string()),
+                                ("detail", &c.detail),
+                            ] {
+                                if !value.is_empty() {
+                                    a.message(annotation::DICT_ENTRIES, |d| {
+                                        d.str(annotation::NAME, key)
+                                            .str(annotation::STRING_VALUE, value);
+                                    });
+                                }
+                            }
                         });
                     }
                 });
@@ -384,11 +400,23 @@ impl Sink for TraceWriter<'_> {
     }
 
     fn loss(&mut self, tid: i32, begin: u64, end: u64, loss: Loss) {
-        self.losses.push(Lost {
+        self.mark(LossMark {
             begin,
-            end: end.max(begin),
-            tid,
+            end,
+            tid: Some(tid),
+            cpu: None,
             loss,
+        });
+    }
+}
+
+impl TraceWriter<'_> {
+    /// A loss not found while building a thread's stacks (from the decoder
+    /// or perf's records).
+    pub fn mark(&mut self, m: LossMark) {
+        self.losses.push(LossMark {
+            end: m.end.max(m.begin),
+            ..m
         });
     }
 }
@@ -398,6 +426,7 @@ pub enum Event {
     Begin(i32, FuncKey, u64),
     Slice(Slice),
     Loss(i32, u64, u64, Loss),
+    Mark(LossMark),
 }
 
 impl TraceWriter<'_> {
@@ -406,6 +435,7 @@ impl TraceWriter<'_> {
             Event::Begin(tid, func, ts) => self.begin(tid, func, ts),
             Event::Slice(ref s) => self.slice(s),
             Event::Loss(tid, begin, end, loss) => self.loss(tid, begin, end, loss),
+            Event::Mark(m) => self.mark(m),
         }
     }
 }
@@ -549,12 +579,24 @@ fn copy_trace(path: &Path, w: &mut dyn Write) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn loss_cause(loss: Loss) -> &'static str {
+/// What a loss is, from worst to mildest (a merged slice is named by the
+/// worst): trace data lost; data there but not decodable; code decoded but
+/// left out or misplaced; time the cpu did not run traced code (no data lost).
+const KINDS: [&str; 4] = ["data_loss", "not_decoded", "dropped", "cpu_stopped"];
+
+/// (index into `KINDS`, cause).
+fn loss_kind(loss: Loss) -> (usize, &'static str) {
     match loss {
-        Loss::Overflow => "overflow",
-        Loss::Truncated => "AUX buffer full",
-        Loss::Missing => "AUX data missing",
-        Loss::Decode(_) => "decode error",
+        Loss::Overflow => (0, "overflow"),
+        Loss::Truncated => (0, "aux_buffer_full"),
+        Loss::Missing => (0, "aux_data_missing"),
+        Loss::RecordsLost(_) => (0, "perf_records_lost"),
+        Loss::Decode(_) => (1, "decode_error"),
+        Loss::Unsynced => (1, "unsynced_bytes"),
+        Loss::Unattributed => (2, "unattributed_run"),
+        Loss::Untimed => (2, "untimed_run"),
+        Loss::CpuStopped => (3, "smi_or_unknown"),
+        Loss::FrequencyChange => (3, "frequency_change"),
     }
 }
 
@@ -563,7 +605,22 @@ fn loss_detail(loss: Loss) -> String {
         Loss::Overflow => "the cpu's internal PT buffer overflowed".into(),
         Loss::Truncated => "perf's AUX buffer was full".into(),
         Loss::Missing => "bytes missing between AUX chunks".into(),
-        Loss::Decode(code) => crate::ipt::errstr(code),
+        Loss::RecordsLost(n) => {
+            format!("perf lost {n} sideband records (mmaps, switches, AUX ranges)")
+        }
+        Loss::Decode(code) => format!("decode error: {}", crate::ipt::errstr(code)),
+        Loss::Unsynced => "trace bytes before the first sync point (PSB) were skipped".into(),
+        Loss::Unattributed => {
+            "code decoded on this cpu belongs to no known thread; not shown".into()
+        }
+        Loss::Untimed => "a run with no timing; shown at the time before it".into(),
+        Loss::CpuStopped => "time passed with (almost) no core cycles outside the idle task \
+                              and no frequency change: most likely firmware (an SMI); \
+                              no trace data lost"
+            .into(),
+        Loss::FrequencyChange => "the core stopped while its frequency changed; \
+                                  no trace data lost"
+            .into(),
     }
 }
 
@@ -572,15 +629,24 @@ fn loss_detail(loss: Loss) -> String {
 struct MergedLoss {
     begin: u64,
     end: u64,
-    /// Distinct causes, in order of first appearance, comma separated;
-    /// likewise `threads` and `detail`.
-    name: String,
+    /// The worst kind among the merged losses.
+    name: &'static str,
+    /// In order of first appearance.
+    causes: Vec<CauseLosses>,
+}
+
+/// The losses of one cause in a merged slice.
+#[derive(Debug, PartialEq)]
+struct CauseLosses {
+    cause: &'static str,
+    /// Distinct values in order of first appearance, comma separated.
     threads: String,
+    cpus: String,
     detail: String,
     count: usize,
 }
 
-fn merge_losses(mut losses: Vec<Lost>) -> Vec<MergedLoss> {
+fn merge_losses(mut losses: Vec<LossMark>) -> Vec<MergedLoss> {
     losses.sort_by_key(|l| (l.begin, l.end));
     let mut out = vec![];
     let mut rest = &losses[..];
@@ -597,47 +663,70 @@ fn merge_losses(mut losses: Vec<Lost>) -> Vec<MergedLoss> {
             })
             .count();
         let (group, tail) = rest.split_at(n);
-        let distinct = |f: fn(&Lost) -> String| {
-            let mut v: Vec<String> = vec![];
-            for s in group.iter().map(f) {
-                if !v.contains(&s) {
-                    v.push(s);
-                }
+        let mut causes: Vec<&'static str> = vec![];
+        for l in group {
+            let cause = loss_kind(l.loss).1;
+            if !causes.contains(&cause) {
+                causes.push(cause);
             }
-            v.join(", ")
-        };
+        }
+        let causes = causes
+            .into_iter()
+            .map(|cause| {
+                let of: Vec<&LossMark> = group
+                    .iter()
+                    .filter(|l| loss_kind(l.loss).1 == cause)
+                    .collect();
+                let distinct = |f: fn(&LossMark) -> Option<String>| {
+                    let mut v: Vec<String> = vec![];
+                    for s in of.iter().filter_map(|l| f(l)) {
+                        if !v.contains(&s) {
+                            v.push(s);
+                        }
+                    }
+                    v.join(", ")
+                };
+                CauseLosses {
+                    cause,
+                    threads: distinct(|l| l.tid.map(|t| t.to_string())),
+                    cpus: distinct(|l| l.cpu.map(|c| c.to_string())),
+                    detail: distinct(|l| Some(loss_detail(l.loss))),
+                    count: of.len(),
+                }
+            })
+            .collect();
+        let kind = group.iter().map(|l| loss_kind(l.loss).0).min().unwrap();
         out.push(MergedLoss {
             begin: first.begin,
             end,
-            name: distinct(|l| loss_cause(l.loss).to_string()),
-            threads: distinct(|l| l.tid.to_string()),
-            detail: distinct(|l| loss_detail(l.loss)),
-            count: n,
+            name: KINDS[kind],
+            causes,
         });
         rest = tail;
     }
     out
 }
 
-/// Data lost on one thread, from `begin` to `end`.
-struct Lost {
-    begin: u64,
-    end: u64,
-    tid: i32,
-    loss: Loss,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn lost(begin: u64, end: u64, tid: i32, loss: Loss) -> Lost {
-        Lost {
+    fn lost(begin: u64, end: u64, tid: i32, loss: Loss) -> LossMark {
+        LossMark {
             begin,
             end,
-            tid,
+            tid: Some(tid),
+            cpu: None,
             loss,
         }
+    }
+
+    /// (cause, count, threads, cpus) per cause.
+    fn causes(m: &MergedLoss) -> Vec<(&str, usize, &str, &str)> {
+        m.causes
+            .iter()
+            .map(|c| (c.cause, c.count, c.threads.as_str(), c.cpus.as_str()))
+            .collect()
     }
 
     #[test]
@@ -648,17 +737,17 @@ mod tests {
             lost(15, 30, 2, Loss::Overflow),
             lost(50, 60, 1, Loss::Missing),
         ]);
-        let spans: Vec<_> = merged
-            .iter()
-            .map(|m| (m.begin, m.end, m.count, m.name.as_str(), m.threads.as_str()))
-            .collect();
+        assert_eq!(merged.len(), 2);
         assert_eq!(
-            spans,
-            vec![
-                (10, 40, 3, "overflow, AUX buffer full", "1, 2"),
-                (50, 60, 1, "AUX data missing", "1"),
-            ]
+            (merged[0].begin, merged[0].end, merged[0].name),
+            (10, 40, "data_loss")
         );
+        assert_eq!(
+            causes(&merged[0]),
+            [("overflow", 2, "1, 2", ""), ("aux_buffer_full", 1, "2", "")]
+        );
+        assert_eq!((merged[1].begin, merged[1].end), (50, 60));
+        assert_eq!(causes(&merged[1]), [("aux_data_missing", 1, "1", "")]);
     }
 
     #[test]
@@ -667,7 +756,33 @@ mod tests {
             lost(10, 100, 1, Loss::Overflow),
             lost(20, 30, 2, Loss::Overflow),
         ]);
-        assert_eq!((merged.len(), merged[0].end, merged[0].count), (1, 100, 2));
-        assert_eq!(merged[0].name, "overflow");
+        assert_eq!((merged.len(), merged[0].end), (1, 100));
+        assert_eq!(causes(&merged[0]), [("overflow", 2, "1, 2", "")]);
+    }
+
+    #[test]
+    fn merged_slice_is_named_by_its_worst_kind_and_keeps_threads_per_cause() {
+        let stopped = LossMark {
+            cpu: Some(3),
+            ..lost(10, 50, 5, Loss::CpuStopped)
+        };
+        let merged = merge_losses(vec![stopped, lost(40, 60, 7, Loss::Decode(1))]);
+        assert_eq!(merged.len(), 1);
+        let m = &merged[0];
+        assert_eq!((m.name, m.begin, m.end), ("not_decoded", 10, 60));
+        // Thread 5 only stopped; it lost nothing.
+        assert_eq!(
+            causes(m),
+            [
+                ("smi_or_unknown", 1, "5", "3"),
+                ("decode_error", 1, "7", "")
+            ]
+        );
+        let alone = merge_losses(vec![LossMark {
+            tid: None,
+            ..stopped
+        }]);
+        assert_eq!(alone[0].name, "cpu_stopped");
+        assert_eq!(causes(&alone[0]), [("smi_or_unknown", 1, "", "3")]);
     }
 }

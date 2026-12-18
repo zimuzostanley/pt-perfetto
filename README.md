@@ -37,7 +37,9 @@ slices.
 The cost is volume, not CPU: a busy core produces hundreds of MB of trace per
 second (here, 1 GB for a 1.4 s run of trace_processor). When the buffer
 cannot drain fast enough the CPU drops data and says so; those gaps show up on
-an "Intel PT trace loss" track. Recordings are therefore seconds long, and
+an "Intel PT trace loss" track, along with anything else not decoded or left
+out, and the stops of a CPU in firmware (SMIs), which cycle-accurate timing
+reveals. Recordings are therefore seconds long, and
 decoding takes a while (about 40x the recorded time on all cores of a laptop).
 
 ## Compared with stack sampling
@@ -137,7 +139,9 @@ pprof -diff_base before.pb.gz after.pb.gz
 Useful options:
 
 - `--aux SIZE` (record): the per-CPU trace buffer, default `64M`. Raise it if
-  the loss track shows overflows.
+  the loss track shows `aux_buffer_full` (perf could not keep up). An
+  `overflow` is the CPU's own buffer; a bigger AUX buffer does not help, but
+  `--cyc off` (less trace) does.
 - `--min-dur DUR` (decode): slices shorter than this are left out of the trace
   (not the profile), default `1us`; `0` keeps all.
 - `--syscalls on|off` (record): syscall events in the system trace. Off by

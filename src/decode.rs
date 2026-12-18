@@ -12,7 +12,7 @@
 use crate::addrspace::{AddrSpace, FuncKey, Generation, SpaceId, NO_SPACE};
 use crate::ipt::{self, Block, Decoder, Event, ImageCache, ImageHandle, Params};
 use crate::perf::{self, PerfData, TimeConv};
-use crate::stack::{Code, Element, End, Item, Loss};
+use crate::stack::{Code, Element, End, Item, Loss, LossMark};
 use crate::timing::{self, Clock, Timer};
 use crate::units::{self, Owners, Unit};
 use crate::x86::{self, Branch};
@@ -122,6 +122,7 @@ pub fn params(perf: &PerfData) -> Params {
         tsc_ctc_ratio_d: pt.tsc_ctc_ratio_d,
         mtc_freq: perf.mtc_freq().unwrap_or(0),
         nom_freq: pt.max_nonturbo_ratio,
+        cyc: perf.cyc(),
     }
 }
 
@@ -155,6 +156,10 @@ pub struct Stats {
     pub error_sites: HashMap<(u32, u64, i32), u64>,
     /// Code blocks at addresses no mapping covers.
     pub unresolved_ips: u64,
+    /// Times a non-idle task's core stopped (see `Loss::CpuStopped`), and
+    /// their total length in ns.
+    pub cpu_stops: u64,
+    pub cpu_stopped_ns: u64,
 }
 
 impl Stats {
@@ -171,6 +176,8 @@ impl Stats {
         self.overflows += o.overflows;
         self.attributed_by_time += o.attributed_by_time;
         self.unattributed_runs += o.unattributed_runs;
+        self.cpu_stops += o.cpu_stops;
+        self.cpu_stopped_ns += o.cpu_stopped_ns;
         self.switches += o.switches;
         self.after_switch += o.after_switch;
         self.execs_in_run += o.execs_in_run;
@@ -197,6 +204,8 @@ pub struct Chunk {
 #[derive(Default)]
 pub struct Output {
     pub chunks: Vec<Chunk>,
+    /// Losses for the loss track that no thread's elements carry.
+    pub marks: Vec<LossMark>,
     pub stats: Stats,
     pub timing: timing::Stats,
 }
@@ -251,7 +260,9 @@ impl<'a> Worker<'a> {
 
     pub fn decode(&mut self, unit: &Unit) -> Output {
         let data = unit.data(&self.cx.perf.map);
-        let mut out = Builder::new(self.cx.space, unit.cpu, Timer::new(self.cx.clock));
+        let start = self.cx.clock.ns(self.cx.time_conv.ns_to_tsc(unit.time));
+        let timer = Timer::new(self.cx.clock).starting_at(start);
+        let mut out = Builder::new(self.cx.space, unit.cpu, timer);
         let mut stats = Stats {
             units: 1,
             bytes: data.len() as u64,
@@ -264,7 +275,8 @@ impl<'a> Worker<'a> {
         }
         out.pending_loss = unit.loss_before;
         if let Some(mut dec) = Decoder::new(&data, &self.cx.params) {
-            self.run(unit, &mut dec, &mut out, &mut stats);
+            let stops = ipt::stopped(&data, &self.cx.params);
+            self.run(unit, &data, &mut dec, &stops, &mut out, &mut stats);
             if let Some(loss) = unit.loss_after {
                 out.lost(out.last_tsc, loss);
             }
@@ -275,6 +287,7 @@ impl<'a> Worker<'a> {
         stats.after_switch = out.relabeled;
         Output {
             chunks: out.chunks,
+            marks: out.marks,
             stats,
             timing: out.timer.stats,
         }
@@ -348,13 +361,30 @@ impl<'a> Worker<'a> {
     }
 
     /// The libipt block/event loop over one unit.
-    fn run(&mut self, unit: &Unit, dec: &mut Decoder, out: &mut Builder, stats: &mut Stats) {
+    /// `data`: the unit's trace, which `dec` decodes. `stops`: the stops of
+    /// the core in it (see `ipt::stopped`).
+    fn run(
+        &mut self,
+        unit: &Unit,
+        data: &[u8],
+        dec: &mut Decoder,
+        stops: &[ipt::Stop],
+        out: &mut Builder,
+        stats: &mut Stats,
+    ) {
+        let mut stops = stops.iter().peekable();
         let mut status = dec.sync_forward();
         stats.unsynced_bytes += if status.is_ok() {
             dec.sync_offset()
         } else {
             unit.len() as u64
         };
+        if status.is_ok()
+            && out.pending_loss.is_none()
+            && ipt::carries_flow(&data[..dec.sync_offset() as usize])
+        {
+            out.pending_loss = Some(Loss::Unsynced);
+        }
         if status.is_ok() {
             self.start_run(unit, dec, out, stats);
         }
@@ -368,6 +398,7 @@ impl<'a> Worker<'a> {
             match status {
                 Ok(flags) if flags & ipt::PTS_EVENT_PENDING != 0 => {
                     status = dec.event(&mut event);
+                    self.passed_stops(&mut stops, dec, out, stats);
                     if status.is_ok() {
                         self.event(unit, dec, &event, out, stats);
                     }
@@ -379,6 +410,7 @@ impl<'a> Worker<'a> {
                 Ok(_) => {
                     block.ninsn = 0;
                     status = dec.next_block(&mut block);
+                    self.passed_stops(&mut stops, dec, out, stats);
                     if let Some(stop) = unit.stop.ip.filter(|_| tail && block.ninsn > 0) {
                         if block.ip == stop {
                             break;
@@ -432,6 +464,54 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+    }
+
+    /// Marks the stops of the core the decoder has read past (see
+    /// `ipt::stopped`). libipt reads packets ahead, so its clock takes the
+    /// time after a stop a little later: the stop is marked at the first jump
+    /// of the clock by at least the minimum, from the last reading before it,
+    /// unless the decoder got past the stop's `until` first. In the idle task
+    /// the core stops in C-states, which is not worth marking.
+    fn passed_stops(
+        &self,
+        stops: &mut std::iter::Peekable<std::slice::Iter<ipt::Stop>>,
+        dec: &mut Decoder,
+        out: &mut Builder,
+        stats: &mut Stats,
+    ) {
+        let pos = dec.offset();
+        while let Some(&stop) = stops.next_if(|s| s.offset < pos) {
+            out.stop_pending = Some(stop);
+        }
+        let Some(stop) = out.stop_pending else {
+            return;
+        };
+        if pos > stop.until {
+            out.stop_pending = None;
+            return;
+        }
+        let Some(now) = dec.time() else { return };
+        if out.last_tsc == 0 || now < out.last_tsc + ipt::min_stopped_tsc(&self.cx.params) {
+            return;
+        }
+        out.stop_pending = None;
+        if out.tid == NO_TASK || out.tid <= IDLE_BASE {
+            return;
+        }
+        let (begin, end) = (self.cx.clock.ns(out.last_tsc), self.cx.clock.ns(now));
+        stats.cpu_stops += 1;
+        stats.cpu_stopped_ns += end.saturating_sub(begin);
+        out.marks.push(LossMark {
+            begin,
+            end,
+            tid: Some(out.tid),
+            cpu: Some(out.cpu),
+            loss: if stop.frequency_change {
+                Loss::FrequencyChange
+            } else {
+                Loss::CpuStopped
+            },
+        });
     }
 
     fn event(
@@ -543,6 +623,10 @@ struct Builder<'a> {
     pending_loss: Option<Loss>,
     timer: Timer,
     chunks: Vec<Chunk>,
+    marks: Vec<LossMark>,
+    /// The decoder read past the end of a stop of the core and its clock has
+    /// not yet jumped (see `Worker::passed_stops`).
+    stop_pending: Option<ipt::Stop>,
     /// The element being extended, and the runtime range of its function.
     cur: Option<(Element, Range<u64>)>,
     last_func: Option<Resolved>,
@@ -588,6 +672,8 @@ impl<'a> Builder<'a> {
             pending_loss: None,
             timer,
             chunks: vec![],
+            marks: vec![],
+            stop_pending: None,
             cur: None,
             last_func: None,
             last_tsc: 0,
@@ -603,6 +689,8 @@ impl<'a> Builder<'a> {
     /// dropped) at perf time `time`.
     fn start_run(&mut self, tid: i32, time: u64) {
         self.end_run(None);
+        // Time passes legitimately before a restart.
+        self.stop_pending = None;
         self.set_task(tid, time);
         self.runs += (tid != NO_TASK) as u64;
         if let Some(loss) = self.pending_loss.take() {
@@ -638,7 +726,21 @@ impl<'a> Builder<'a> {
             return;
         }
         let mut elements = std::mem::take(&mut self.run);
-        self.timer.finish(&mut elements, next_raw);
+        let timed = self.timer.finish(&mut elements, next_raw);
+        let lost = match (self.tid, timed) {
+            (NO_TASK, _) => Some(Loss::Unattributed),
+            (_, false) => Some(Loss::Untimed),
+            _ => None,
+        };
+        if let Some(loss) = lost {
+            self.marks.push(LossMark {
+                begin: elements[0].ts,
+                end: elements[elements.len() - 1].ts,
+                tid: (self.tid != NO_TASK).then_some(self.tid),
+                cpu: Some(self.cpu),
+                loss,
+            });
+        }
         if self.tid != NO_TASK {
             self.chunks.push(Chunk {
                 tid: self.tid,

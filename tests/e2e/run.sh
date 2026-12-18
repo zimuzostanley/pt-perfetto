@@ -50,16 +50,17 @@ fi
 # order. Order across cpus is checked by check.sql.) Only callgraph's threads
 # are compared: with -a, other processes may run code that cannot be decoded
 # (JIT), and where the decoder resyncs after that depends on the cuts.
+# Threads are compared by tid: track ids depend on what else is in the trace.
 PT_PERFETTO_UNIT_BYTES=1 "$pt" decode "$out/rec" --min-dur 0 -o "$out/small-units.pftrace" 2>/dev/null || [ $? -eq 3 ]
 calls="from slice s join thread_track tt on s.track_id = tt.id join thread using (utid)
   join process using (upid) where process.name glob '*callgraph'"
 for t in default:rec/trace.pftrace.gz small-units:small-units.pftrace; do
   "$tp" -q /dev/stdin "$out/${t#*:}" >"$out/${t%%:*}.shape" 2>/dev/null <<SQL
-select s.track_id, s.depth, s.name, (select p.name from slice p where p.id = s.parent_id) parent
+select thread.tid, s.depth, s.name, (select p.name from slice p where p.id = s.parent_id) parent
 $calls order by 1, 2, 3, 4;
 SQL
   "$tp" -q /dev/stdin "$out/${t#*:}" >"$out/${t%%:*}.times" 2>/dev/null <<SQL
-select s.ts, s.dur $calls order by s.track_id, s.ts, s.depth;
+select s.ts, s.dur $calls order by thread.tid, s.ts, s.depth;
 SQL
 done
 if ! cmp -s "$out/default.shape" "$out/small-units.shape"; then

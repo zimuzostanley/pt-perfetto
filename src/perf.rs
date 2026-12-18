@@ -140,6 +140,8 @@ pub struct PtInfo {
     pub pmu_type: u32,
     /// Bit mask of `mtc_period` in the intel_pt attr.config.
     pub mtc_freq_mask: u64,
+    /// Bit of `cyc` in the intel_pt attr.config.
+    pub cyc_bit: u64,
     pub tsc_ctc_ratio_n: u32,
     pub tsc_ctc_ratio_d: u32,
     pub max_nonturbo_ratio: u8,
@@ -470,6 +472,7 @@ fn parse_pt_info(body: &[u8]) -> PtInfo {
     PtInfo {
         pmu_type: p[0] as u32,
         mtc_freq_mask: p[11],
+        cyc_bit: p[14],
         tsc_ctc_ratio_n: p[12] as u32,
         tsc_ctc_ratio_d: p[13] as u32,
         max_nonturbo_ratio: p[15] as u8,
@@ -485,6 +488,15 @@ impl PerfData {
         let attr = self.attrs.iter().find(|a| a.kind == pt.pmu_type)?;
         let mask = pt.mtc_freq_mask;
         Some(((attr.config & mask) >> mask.trailing_zeros().min(63)) as u8)
+    }
+
+    /// Whether the trace has CYC packets (cycle-accurate mode).
+    pub fn cyc(&self) -> bool {
+        let Some(pt) = self.pt else { return false };
+        self.attrs
+            .iter()
+            .find(|a| a.kind == pt.pmu_type)
+            .is_some_and(|a| a.config & pt.cyc_bit != 0)
     }
 }
 

@@ -17,7 +17,9 @@ select 'user code ' || name, count(*) from k_slice where category = 'user' group
 union all
 select 'trace loss markers', count(*) from slice s
 join track t on s.track_id = t.id
-join args a on a.arg_set_id = s.arg_set_id and a.key = 'debug.threads'
+-- Per cause: debug.<cause>.threads. CPU stops lose nothing.
+join args a on a.arg_set_id = s.arg_set_id and a.key glob 'debug.*.threads'
+  and a.key not in ('debug.smi_or_unknown.threads', 'debug.frequency_change.threads')
 where t.name = 'Intel PT trace loss'
   and exists (select 1 from workers w where ', ' || a.string_value || ', ' glob '*, ' || w.tid || ', *')
 having count(*) > 0;

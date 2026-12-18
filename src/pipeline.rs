@@ -7,6 +7,7 @@
 //! budget, so the pipeline cannot stall.
 
 use crate::decode::{Chunk, Context, Output, Stats, Worker};
+use crate::stack::LossMark;
 use crate::timing;
 use crate::units::Unit;
 use std::collections::{HashMap, VecDeque};
@@ -41,12 +42,13 @@ impl Drop for PanicGuard<'_> {
 
 /// Decodes `streams` (each a list of units in stream order) on `threads`
 /// workers and calls `f` with every chunk, merged across streams by time.
+/// Returns the stats and the units' loss marks.
 pub fn decode(
     cx: &Context,
     streams: Vec<Vec<Unit>>,
     threads: usize,
     mut f: impl FnMut(Chunk),
-) -> (Stats, timing::Stats) {
+) -> (Stats, timing::Stats, Vec<LossMark>) {
     let units: Vec<Unit> = streams.into_iter().flatten().collect();
     let mut by_stream: Vec<VecDeque<usize>> = vec![];
     for (id, u) in units.iter().enumerate() {
@@ -96,6 +98,7 @@ pub fn decode(
 
     let mut stats = Stats::default();
     let mut tstats = timing::Stats::default();
+    let mut marks = vec![];
     std::thread::scope(|scope| {
         for _ in 0..threads {
             let (units, state, cv, take) = (&units, &state, &cv, &take);
@@ -133,6 +136,7 @@ pub fn decode(
                 cv.notify_all();
                 stats.add(&out.stats);
                 tstats.add(&out.timing);
+                marks.extend(out.marks);
                 heads[stream] = out.chunks.into();
             }
         };
@@ -152,5 +156,5 @@ pub fn decode(
             fill(i, &mut heads);
         }
     });
-    (stats, tstats)
+    (stats, tstats, marks)
 }

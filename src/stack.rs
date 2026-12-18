@@ -37,6 +37,33 @@ pub enum Loss {
     Missing,
     /// libipt decode error (`pt_error_code`, made positive).
     Decode(i32),
+    /// Bytes before the first sync point (PSB) of a unit, with nothing lost
+    /// before it that would explain them.
+    Unsynced,
+    /// Code whose thread is unknown; not output.
+    Unattributed,
+    /// A run without any timing; output at the time before it.
+    Untimed,
+    /// Time passed while the core ran (almost) no cycles, outside the idle
+    /// task, with no frequency change after: firmware (SMI) most likely.
+    /// Nothing is lost from the trace.
+    CpuStopped,
+    /// As `CpuStopped`, followed by a new core frequency: the core stops
+    /// while its clock changes.
+    FrequencyChange,
+    /// perf lost this many sideband records (mmaps, switches, AUX ranges).
+    RecordsLost(u64),
+}
+
+/// A loss for the loss track: from `begin` to `end` (ns), on a thread and/or
+/// cpu where known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LossMark {
+    pub begin: u64,
+    pub end: u64,
+    pub tid: Option<i32>,
+    pub cpu: Option<i32>,
+    pub loss: Loss,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
